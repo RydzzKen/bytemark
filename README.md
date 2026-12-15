@@ -1,118 +1,169 @@
 # ByteMark
 
-ByteMark menyisipkan metadata dan pesan ke dalam file apa pun tanpa mengubah
-byte aslinya, lalu membacanya kembali dari trailer di akhir file. Default-nya
-payload di-obfuscate dengan stream XOR berbasis SHA-256 dan dilindungi checksum;
-mode `--raw` menyimpan JSON polos.
+ByteMark embeds metadata and a message in any file without changing its
+original bytes, then reads them back from a trailer appended at the end of
+the file. The default payload is obfuscated with a SHA-256 based XOR stream
+and protected by a checksum. That is obfuscation only, **not encryption**.
+The `--raw` mode stores plain JSON (with an internal checksum field).
 
-ByteMark adalah script C+ (`bytemark.cp`), bukan binary mandiri. Runtime C+
-versi **1.7.0 atau lebih baru** dibutuhkan agar bisa dipasang sebagai command
-lewat registry.
+ByteMark is a single-file C+ script (`bytemark.cp`), not a standalone binary.
+It needs the C+ runtime. Installing it as a command through the registry
+needs C+ **1.7.0 or newer** (app package support); the script itself runs on
+C+ 1.6.1+.
 
-## Instalasi
+## Installation
 
 ```sh
 cplus install bytemark
 ```
 
-Perintah di atas memasang modul ke
-`~/.local/share/cplus/modules/bytemark.cp` dan membuat launcher
-`~/.local/bin/bytemark`. Pastikan `~/.local/bin` ada di `PATH`.
-
-Setelah itu ByteMark bisa dipanggil dari direktori mana pun:
+This installs the module to `~/.local/share/cplus/modules/bytemark.cp` and
+creates the `bytemark` command in `~/.local/bin` (in `$PREFIX/bin` on
+Termux). Make sure that directory is on your `PATH`.
 
 ```sh
 bytemark foto.png --read-meta
-```
-
-Update dan hapus:
-
-```sh
-cplus update bytemark
+cplus update bytemark        # update module and launcher
 cplus uninstall --yes bytemark
 ```
 
-Uninstall hanya menghapus launcher yang masih ditandai
-`# cplus-app-launcher: bytemark`; file lain dengan nama sama tidak disentuh.
+Uninstall only removes the launcher while it still carries the
+`# cplus-app-launcher: bytemark` marker.
 
-## Pemakaian
-
-```text
-ByteMark :: V1.1.0
-
-1. Hex/Text Viewer:
-   bytemark <file> [--tool <xxd|hexdump|cat>] [--head N | --tail N]
-
-2. Sisipkan Metadata / Pesan (Default: Obfuscated):
-   bytemark <file> --inject [--msg "teks"] [--msg-file file.txt] [--meta "k=v"] [--raw] [--force]
-
-3. Baca, Cari, atau Hapus Metadata / Pesan:
-   bytemark <file> --read-meta
-   bytemark <file> --search <kata_kunci>
-   bytemark <file> --strip-meta
-```
-
-Contoh:
+Run from source without installing:
 
 ```sh
-bytemark example.png --inject --msg "catatan rilis" --meta "versi=1.0"
+cplus bytemark.cp foto.png --read-meta
+```
+
+## Usage
+
+```text
+ByteMark :: v1.2.0
+
+bytemark <file> [options]                view file (native hex viewer by default)
+bytemark <file> --inject [options]       add or update metadata/message
+bytemark <file> --read-meta              show metadata and message
+bytemark <file> --search <text>          search metadata/message (case-insensitive by default)
+bytemark <file> --get <key>              print one metadata value (or "message")
+bytemark <file> --remove <key>           remove a metadata key (rewrites the trailer)
+bytemark <file> --clear-msg              clear the message (rewrites the trailer)
+bytemark <file> --clear-meta             clear all metadata (rewrites the trailer)
+bytemark <file> --extract <name|all>     extract stored attachments
+bytemark <file> --verify                 check trailer integrity
+bytemark <file> --strip-meta             remove trailer, restoring the original bytes
+bytemark <dir>  --scan [--recursive]     list files that carry a trailer
+```
+
+Examples:
+
+```sh
+bytemark example.png --inject --msg "release notes" --meta "version=1.0"
+bytemark example.png --inject --msg-file notes.txt --attach logo.png
 bytemark example.png --read-meta
-bytemark example.png --search rilis
+bytemark example.png --search RELEASE
+bytemark example.png --get version
+bytemark example.png --remove version
+bytemark example.png --extract logo.png --output ./logo.png
+bytemark example.png --verify
 bytemark example.png --strip-meta
+bytemark photos/ --scan --recursive
 ```
 
-`--msg-file` membaca pesan dari file teks. `--meta` boleh diulang untuk beberapa
-pasangan `key=value`.
+Injecting into a file that already has a trailer preserves the existing
+metadata, message, and attachments, then applies the new values. Without
+`--raw` or `--obfuscate`, the existing storage mode is preserved on update.
+Trailer replacement is atomic for files up to 64 MiB (same-directory temp
+file + rename); larger files are rewritten in place with a warning. The
+original modification time is preserved unless `--no-preserve-times` is used.
 
-### Update metadata
+### Options
 
-Inject ulang pada file yang sudah punya trailer akan mempertahankan metadata dan
-pesan lama, lalu menimpa bagian yang diberikan lewat argumen baru. Penggantian
-trailer dilakukan secara atomik untuk file sampai 64 MiB.
+| Option | Meaning |
+|---|---|
+| `--msg <text>` | message text (inject) |
+| `--msg-file <path\|->` | message from a file, or from stdin with `-` |
+| `--meta <key=value>` | metadata pair, repeatable (inject) |
+| `--attach <path>` | attach a binary file, repeatable (inject) |
+| `--raw` | plain JSON payload with `_checksum` field |
+| `--obfuscate` | force obfuscated storage when updating |
+| `--compress` | zlib-compress the payload (obfuscated mode only) |
+| `--force` | allow risky containers / replace unreadable trailers |
+| `--case-sensitive` | search case-sensitively (default: insensitive) |
+| `--regex` | search text is a POSIX ERE pattern |
+| `--tool <native\|xxd\|hexdump\|cat>` | viewer tool (default: native) |
+| `--head <n>`, `--tail <n>` | first/last *n* viewer lines |
+| `--backup` | write `<file>.bak` before modifying in place |
+| `--dry-run` | report what would change without writing |
+| `--output <path>` | write the result to `<path>` instead of in place |
+| `--sidecar[=<path>]` | store metadata in `<file>.bytemark.json` instead of a trailer |
+| `--no-preserve-times` | do not restore the original modification time |
+| `--json` | machine-readable output |
+| `--quiet` | suppress informational output |
+| `--color=<auto\|always\|never>`, `--no-color` | color control (honors `NO_COLOR`, `FORCE_COLOR`, `TERM=dumb`) |
+| `-h, --help`, `-v, --version` | help / version |
+| `--` | treat following arguments as file names |
 
-### Format berisiko
+Multiple files can be processed in one run for `--read-meta`, `--search`,
+`--get`, `--verify`, `--strip-meta`, `--inject`, edits, `--extract`, and the
+viewer. `--json` then emits one JSON object per file.
 
-Trailer tambahan dapat merusak container yang menyimpan indeks di akhir file.
-ByteMark mendeteksi ZIP (termasuk DOCX/XLSX/EPUB/JAR), gzip, bzip2, xz, 7z, dan
-RAR. Injeksi ke format tersebut ditolak kecuali memakai `--force`:
+### Risky formats
 
-```sh
-bytemark arsip.zip --inject --msg "test" --force
-```
+Appending a trailer can break containers that keep indexes at the end of
+the file. ZIP (including DOCX/XLSX/EPUB/JAR), gzip, bzip2, xz, 7z, and RAR
+are detected by magic bytes and refused unless `--force` is passed. PDF
+gets a warning. `--strip-meta` always restores the exact original bytes.
 
-Gunakan `--strip-meta` untuk mengembalikan file ke kondisi semula. Untuk file
-yang lebih besar dari 64 MiB, metadata ditulis tanpa atomic replace dan
-ByteMark menampilkan peringatan.
+### Sidecar mode
 
-## Format trailer
+With `--sidecar`, metadata lives in `<file>.bytemark.json` (or the given
+path) and the target file is never modified. Use `--sidecar` with
+`--inject`, `--read-meta`, `--search`, `--get`, `--verify`, `--extract`,
+and `--strip-meta` (which deletes the sidecar file).
 
-Trailer terdiri dari payload, magic 16 byte, dan 8 digit panjang payload:
+## Trailer format
 
 ```text
-<payload><bytemark_OBF_V2:><8 digit panjang>
-<payload><bytemark_RAW_V2:><8 digit panjang>
+<payload><bytemark_OBF_V2:><8-digit payload length>
+<payload><bytemark_RAW_V2:><8-digit payload length>
 ```
 
-Payload obfuscated berisi salt 8 byte, checksum 16 byte, lalu ciphertext.
-Trailer V2 lama tetap dapat dibaca.
+The payload object is:
+
+```json
+{
+  "updated_at": "2026-12-15 16:00:00",
+  "meta": {"key": "value"},
+  "message": "text",
+  "attachments": [{"name": "file.bin", "size": 123, "data": "<base64>"}]
+}
+```
+
+- **Obfuscated**: base64 of `salt(8) || checksum(16 hex) || ciphertext`.
+  The XOR stream derives each 32-byte block from
+  `SHA256("bytemark::cplus-1.5.4::shield:<salt>:<counter>")`.
+  With `--compress`, the plain bytes are zlib data instead of JSON
+  (detected by the `0x78` zlib header on read).
+- **Raw**: the JSON object plus a `"_checksum"` field holding the first 16
+  hex digits of the SHA-256 of the object without that field. Legacy raw
+  payloads without `_checksum` are still readable and reported as
+  "unchecked". Because the checksum lives inside the JSON, older ByteMark
+  versions can still read new raw payloads.
+- Trailer V2 files written by older ByteMark versions remain readable.
 
 ## Development
 
-Jalankan langsung dari source:
-
 ```sh
-cplus bytemark.cp example.png --read-meta
+bash tests/run.sh        # needs cplus on PATH and python3
 ```
 
-Tes regresi (butuh `cplus` di `PATH` dan `python3`):
+The suite covers roundtrips (obfuscated/raw/compressed), NUL content,
+legacy V2 trailers, malformed and tampered payloads, risky-format guards,
+search modes, colors, the native viewer, scanning, sidecars, backup /
+dry-run / output modes, stdin messages, batch runs, mtime preservation,
+and attachment extraction (including path-traversal containment).
 
-```sh
-bash tests/run.sh
-```
-
-Tes mencakup roundtrip obfuscated/raw, trailer JSON cacat, checksum rusak,
-kompatibilitas V2 lama, guard ZIP/gzip, konten NUL, dan update atomik.
-
-## Lisensi
+## License
 
 MIT.

@@ -55,10 +55,10 @@ ByteMark :: V1.1.0
 Contoh:
 
 ```sh
-bytemark gambar.png --inject --msg "catatan rilis" --meta "versi=1.0"
-bytemark gambar.png --read-meta
-bytemark gambar.png --search rilis
-bytemark gambar.png --strip-meta
+bytemark example.png --inject --msg "catatan rilis" --meta "versi=1.0"
+bytemark example.png --read-meta
+bytemark example.png --search rilis
+bytemark example.png --strip-meta
 ```
 
 `--msg-file` membaca pesan dari file teks. `--meta` boleh diulang untuk beberapa
@@ -101,7 +101,7 @@ Trailer V2 lama tetap dapat dibaca.
 Jalankan langsung dari source:
 
 ```sh
-cplus bytemark.cp gambar.png --read-meta
+cplus bytemark.cp example.png --read-meta
 ```
 
 Tes regresi (butuh `cplus` di `PATH` dan `python3`):

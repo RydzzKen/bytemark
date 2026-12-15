@@ -45,7 +45,7 @@ PY
 
 echo "== version, help, argument errors"
 out=$(bm --version); rc=$?
-check_eq "--version output" "bytemark 1.2.0" "$out"
+check_eq "--version output" "bytemark 1.3.0" "$out"
 check_rc "--version exit code" 0 $rc
 out=$(bm --help); rc=$?
 check_contains "--help mentions inject" "$out" "--inject"
@@ -394,6 +394,95 @@ PY
 mkdir -p "$TMP/evilout"
 bm "$TMP/evil.png" --extract all --output "$TMP/evilout" >/dev/null
 [ ! -e "$TMP/evil.txt" ] && [ -f "$TMP/evilout/evil.txt" ] && ok "attachment traversal is contained" || bad "attachment traversal is contained"
+
+echo "== P3: keygen, signatures, encryption"
+if "$CPLUS_BIN" -e 'import "crypto"; print(len(crypto.ed25519_keygen()["private"]) == 64)' 2>/dev/null | grep -q true; then
+    out=$(bm --keygen "$TMP/signer.key"); rc=$?
+    check_rc "keygen succeeds" 0 $rc
+    [ -f "$TMP/signer.key" ] && [ -f "$TMP/signer.key.pub" ] && ok "keygen writes private and public key" || bad "keygen writes private and public key"
+    priv_mode=$(stat -c %a "$TMP/signer.key")
+    check_eq "private key file mode is 0600" "600" "$priv_mode"
+    bm --keygen "$TMP/signer.key" >/dev/null 2>&1; check_rc "keygen refuses to overwrite" 1 $?
+    bm --keygen "$TMP/other.key" >/dev/null
+
+    cp "$TMP/base.png" "$TMP/signed.png"
+    bm "$TMP/signed.png" --inject --sign --private-key "$TMP/signer.key" --msg "signed payload" --meta "a=1" >/dev/null
+    out=$(bm "$TMP/signed.png" --read-meta)
+    check_contains "signed read shows valid signature" "$out" "Ed25519 valid (embedded key)"
+    out=$(bm "$TMP/signed.png" --verify --json)
+    printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["signature"]=="valid_embedded" and len(d["signature_key"])==64' \
+        && ok "verify JSON reports signature" || bad "verify JSON reports signature"
+    bm "$TMP/signed.png" --verify --trusted-key "$TMP/signer.key.pub" >/dev/null
+    check_rc "trusted key verifies" 0 $?
+    bm "$TMP/signed.png" --verify --trusted-key "$TMP/other.key.pub" >/dev/null 2>&1
+    check_rc "wrong trusted key rejected" 1 $?
+    # Tampering with the host bytes must invalidate the signature.
+    cp "$TMP/signed.png" "$TMP/signed-tamper.png"
+    python3 - "$TMP/signed-tamper.png" <<'PY'
+import sys
+p = sys.argv[1]
+d = bytearray(open(p, "rb").read())
+d[10] ^= 1
+open(p, "wb").write(bytes(d))
+PY
+    bm "$TMP/signed-tamper.png" --verify >/dev/null 2>&1
+    check_rc "tampered host bytes invalidate signature" 1 $?
+    # Unsigned update drops the signature with a warning.
+    out=$(bm "$TMP/signed.png" --inject --msg "unsigned now" 2>&1 >/dev/null)
+    check_contains "unsigned update warns about dropped signature" "$out" "signature does not cover"
+    out=$(bm "$TMP/signed.png" --verify --json)
+    printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["signature"]=="absent"' \
+        && ok "signature dropped after unsigned update" || bad "signature dropped after unsigned update"
+    # Raw + signed roundtrip (checksum and signature coexist).
+    cp "$TMP/base.png" "$TMP/signed-raw.bin"
+    bm "$TMP/signed-raw.bin" --inject --raw --sign --private-key "$TMP/signer.key" --msg "raw signed" >/dev/null
+    bm "$TMP/signed-raw.bin" --verify >/dev/null
+    check_rc "raw signed payload verifies" 0 $?
+    bm "$TMP/signed-raw.bin" --strip-meta >/dev/null
+    cmp -s "$TMP/signed-raw.bin" "$TMP/base.png" && ok "raw signed strip restores bytes" || bad "raw signed strip restores bytes"
+    bm "$TMP/signed.png" --strip-meta >/dev/null
+    cmp -s "$TMP/signed.png" "$TMP/base.png" && ok "signed strip restores bytes" || bad "signed strip restores bytes"
+
+    # Encrypted trailer (AES-256-GCM, passphrase via file).
+    printf 'correct horse battery staple\n' > "$TMP/pass.txt"
+    cp "$TMP/base.png" "$TMP/enc.bin"
+    bm "$TMP/enc.bin" --inject --encrypt --passphrase-file "$TMP/pass.txt" --msg "secret note" --meta "k=v" >/dev/null
+    out=$(bm "$TMP/enc.bin" --read-meta --passphrase-file "$TMP/pass.txt")
+    check_contains "encrypted read-back with passphrase" "$out" "secret note"
+    check_contains "encrypted mode reported" "$out" "AES-256-GCM"
+    bm "$TMP/enc.bin" --read-meta >/dev/null 2>&1
+    check_rc "encrypted read without passphrase fails" 1 $?
+    printf 'wrong pass\n' > "$TMP/wrongpass.txt"
+    bm "$TMP/enc.bin" --read-meta --passphrase-file "$TMP/wrongpass.txt" >/dev/null 2>&1
+    check_rc "encrypted read with wrong passphrase fails" 1 $?
+    out=$(bm "$TMP/enc.bin" --verify --passphrase-file "$TMP/pass.txt" --json)
+    printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["mode"]=="encrypted" and d["encrypted"]==True and d["ok"]==True' \
+        && ok "verify JSON reports encrypted mode" || bad "verify JSON reports encrypted mode"
+    out=$(bm "$TMP/enc.bin" --search SECRET --passphrase-file "$TMP/pass.txt")
+    check_contains "search works on encrypted payload" "$out" "[Message line 1]"
+    # Update without passphrase must refuse to discard the encrypted payload.
+    bm "$TMP/enc.bin" --inject --msg "nope" >/dev/null 2>&1
+    check_rc "update encrypted without passphrase refused" 1 $?
+    # Edit with passphrase keeps encryption; env passphrase works too.
+    bm "$TMP/enc.bin" --remove k --passphrase-file "$TMP/pass.txt" >/dev/null
+    BYTEMARK_PASSPHRASE='correct horse battery staple' bm "$TMP/enc.bin" --verify >/dev/null
+    check_rc "env passphrase decrypts edited trailer" 0 $?
+    out=$(BYTEMARK_PASSPHRASE='correct horse battery staple' bm "$TMP/enc.bin" --read-meta)
+    check_not_contains "edited encrypted payload lost removed key" "$out" "k : v"
+    bm "$TMP/enc.bin" --inject --encrypt --raw --msg x --passphrase-file "$TMP/pass.txt" >/dev/null 2>&1
+    check_rc "--encrypt with --raw rejected" 1 $?
+    bm "$TMP/enc.bin" --strip-meta >/dev/null
+    cmp -s "$TMP/enc.bin" "$TMP/base.png" && ok "encrypted strip without passphrase restores bytes" || bad "encrypted strip without passphrase restores bytes"
+    # Encrypted + signed: signature inside the encrypted payload.
+    cp "$TMP/base.png" "$TMP/enc-signed.bin"
+    bm "$TMP/enc-signed.bin" --inject --encrypt --sign --private-key "$TMP/signer.key" --passphrase-file "$TMP/pass.txt" --msg "both" >/dev/null
+    out=$(bm "$TMP/enc-signed.bin" --read-meta --passphrase-file "$TMP/pass.txt")
+    check_contains "encrypted+signed read shows signature" "$out" "Ed25519 valid"
+    bm "$TMP/enc-signed.bin" --strip-meta >/dev/null
+    cmp -s "$TMP/enc-signed.bin" "$TMP/base.png" && ok "encrypted+signed strip restores bytes" || bad "encrypted+signed strip restores bytes"
+else
+    ok "P3 tests skipped (cplus without ed25519 support, needs >= 1.7.2)"
+fi
 
 echo
 echo "$PASS passed, $FAIL failed"

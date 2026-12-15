@@ -15,6 +15,15 @@
 # Requires C+ >= 1.6.1 (crypto.xor, fs.truncate, fs.write_atomic). Optional
 # core helpers (process.getenv, process.is_tty, fs.utime) are used when
 # present and fall back gracefully on older cores.
+#
+# P3 additions need C+ >= 1.7.2 (built with OpenSSL):
+#   * --encrypt stores the payload with a third trailer magic,
+#     bytemark_ENC_V3:, using AES-256-GCM. The key comes from PBKDF2-HMAC-
+#     SHA256 (600,000 iterations, random 16-byte salt) over a passphrase from
+#     --passphrase-file, --passphrase, or BYTEMARK_PASSPHRASE.
+#   * --sign attaches an Ed25519 signature (_signature/_public_key fields)
+#     over the file bytes before the trailer plus the payload JSON, so any
+#     change to either one is detected. --keygen creates a key pair.
 
 import "fs"
 import "shell"
@@ -26,9 +35,13 @@ import "crypto"
 import "regex"
 import "compression_native"
 
-let VERSION_STR = "1.2.0"
+let VERSION_STR = "1.3.0"
 let MAGIC_OBF = "bytemark_OBF_V2:"
 let MAGIC_RAW = "bytemark_RAW_V2:"
+let MAGIC_ENC = "bytemark_ENC_V3:"
+let ENC_ITERATIONS = 600000
+let ENC_AAD = "bytemark-enc-v3"
+let SIG_DOMAIN = "bytemark-sig-v1"
 let FOOTER_LEN = 24   # 16-byte magic + 8-digit payload length
 let OBF_PEPPER = "bytemark::cplus-1.5.4::shield"
 let MAX_ATOMIC_BYTES = 64 * 1024 * 1024
@@ -56,6 +69,17 @@ let opt_regex = false
 let opt_recursive = false
 let opt_sidecar = false
 let opt_sidecar_path = nil
+let opt_passphrase = nil
+let opt_passphrase_file = nil
+let opt_encrypt = false
+let opt_sign = false
+let opt_private_key = nil
+let opt_trusted_key = nil
+let trusted_key_hex = nil
+let _pass_resolved = false
+let _pass_value = nil
+let _pass_error = ""
+let _skip_decrypt = false
 
 let _env_inited = false
 let _env_no_color = nil
@@ -168,6 +192,208 @@ fn _is_tty_fd(fd) {
     return false
   }
   return st["mode"] / 4096 == 2
+}
+
+let _crypto_error = ""
+
+fn _is_hex_len(s, n) {
+  if len(s) != n {
+    return false
+  }
+  for ch in s {
+    let c = ord(ch)
+    let ok = (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+    if not ok {
+      return false
+    }
+  }
+  return true
+}
+
+fn _strip_trailing_newline(s) {
+  if len(s) > 0 and substr(s, len(s) - 1, 1) == "\n" {
+    s = substr(s, 0, len(s) - 1)
+  }
+  if len(s) > 0 and substr(s, len(s) - 1, 1) == "\r" {
+    s = substr(s, 0, len(s) - 1)
+  }
+  return s
+}
+
+# Passphrase source, in priority order: --passphrase-file, --passphrase,
+# then the BYTEMARK_PASSPHRASE environment variable. Resolved once.
+fn _resolve_passphrase() {
+  if _pass_resolved {
+    return _pass_value
+  }
+  _pass_resolved = true
+  _pass_value = nil
+  _pass_error = ""
+  if opt_passphrase_file != nil {
+    if not fs.exists(opt_passphrase_file) or not fs.is_file(opt_passphrase_file) {
+      _pass_error = "passphrase file '" + opt_passphrase_file + "' not found"
+      return nil
+    }
+    let raw = nil
+    try {
+      raw = fs.read(opt_passphrase_file)
+    } catch e {
+      _pass_error = "passphrase file '" + opt_passphrase_file + "' could not be read: " + str(e)
+      return nil
+    }
+    let v = _strip_trailing_newline(raw)
+    if v == "" {
+      _pass_error = "passphrase file '" + opt_passphrase_file + "' is empty"
+      return nil
+    }
+    _pass_value = v
+    return _pass_value
+  }
+  if opt_passphrase != nil {
+    if opt_passphrase == "" {
+      _pass_error = "--passphrase must not be empty"
+      return nil
+    }
+    _warn("--passphrase is visible in the process list; prefer --passphrase-file or BYTEMARK_PASSPHRASE.")
+    _pass_value = opt_passphrase
+    return _pass_value
+  }
+  let env_pass = _getenv("BYTEMARK_PASSPHRASE")
+  if env_pass != nil and env_pass != "" {
+    _pass_value = env_pass
+  }
+  return _pass_value
+}
+
+fn _be32(n) {
+  return chr((n / 16777216) % 256) + chr((n / 65536) % 256) + chr((n / 256) % 256) + chr(n % 256)
+}
+
+fn _parse_be32(s) {
+  return ord(substr(s, 0, 1)) * 16777216 + ord(substr(s, 1, 1)) * 65536 + ord(substr(s, 2, 1)) * 256 + ord(substr(s, 3, 1))
+}
+
+fn _derive_key_hex(passphrase, salt, iterations) {
+  _crypto_error = ""
+  let derived = nil
+  try {
+    derived = crypto.pbkdf2(passphrase, salt, iterations, 32)
+  } catch e {
+    _crypto_error = "key derivation needs C+ >= 1.7.2 built with OpenSSL (" + str(e) + ")"
+    return nil
+  }
+  if derived == nil {
+    _crypto_error = "key derivation failed"
+    return nil
+  }
+  return derived
+}
+
+# Envelope: base64( salt16 || nonce12 || iterations-be32 || ciphertext || tag16 )
+fn _encrypt_bytes(plain_bytes, passphrase) {
+  _crypto_error = ""
+  let salt = crypto.random_bytes(16)
+  let nonce = crypto.random_bytes(12)
+  let key_hex = _derive_key_hex(passphrase, salt, ENC_ITERATIONS)
+  if key_hex == nil {
+    return nil
+  }
+  let enc = nil
+  try {
+    enc = crypto.aes_gcm_encrypt(key_hex, crypto.hex_encode(nonce), plain_bytes, ENC_AAD)
+  } catch e {
+    _crypto_error = "encryption needs C+ >= 1.7.2 built with OpenSSL (" + str(e) + ")"
+    return nil
+  }
+  if enc == nil {
+    _crypto_error = "encryption failed"
+    return nil
+  }
+  let envelope = salt + nonce + _be32(ENC_ITERATIONS) + crypto.hex_decode(enc["ciphertext"]) + crypto.hex_decode(enc["tag"])
+  return crypto.base64_encode(envelope)
+}
+
+# Returns plaintext bytes, or nil with _crypto_error set ("auth_failed"
+# when the passphrase is wrong or the ciphertext was tampered with).
+fn _decrypt_body(body, passphrase) {
+  _crypto_error = ""
+  let raw = crypto.base64_decode(body)
+  if raw == nil or len(raw) < 48 {
+    _crypto_error = "encrypted payload is malformed"
+    return nil
+  }
+  let salt = substr(raw, 0, 16)
+  let nonce = substr(raw, 16, 12)
+  let iterations = _parse_be32(substr(raw, 28, 4))
+  if iterations < 1 or iterations > 5000000 {
+    _crypto_error = "encrypted payload parameters are out of range"
+    return nil
+  }
+  let ct = substr(raw, 32, len(raw) - 48)
+  let tag = substr(raw, len(raw) - 16, 16)
+  let key_hex = _derive_key_hex(passphrase, salt, iterations)
+  if key_hex == nil {
+    return nil
+  }
+  let plain = nil
+  try {
+    plain = crypto.aes_gcm_decrypt(key_hex, crypto.hex_encode(nonce), crypto.hex_encode(ct), crypto.hex_encode(tag), ENC_AAD)
+  } catch e {
+    _crypto_error = "decryption needs C+ >= 1.7.2 built with OpenSSL (" + str(e) + ")"
+    return nil
+  }
+  if plain == nil {
+    _crypto_error = "auth_failed"
+    return nil
+  }
+  return plain
+}
+
+fn _read_key_file(path, what) {
+  _crypto_error = ""
+  if not fs.exists(path) or not fs.is_file(path) {
+    _crypto_error = what + " file '" + path + "' not found"
+    return nil
+  }
+  let raw = nil
+  try {
+    raw = fs.read(path)
+  } catch e {
+    _crypto_error = what + " file '" + path + "' could not be read: " + str(e)
+    return nil
+  }
+  let v = _lower_ascii(text.trim(raw))
+  if not _is_hex_len(v, 64) {
+    _crypto_error = what + " file '" + path + "' must contain 64 hex characters (32 bytes)"
+    return nil
+  }
+  return v
+}
+
+fn _make_sign_context(filepath, prefix_len) {
+  _build_error = ""
+  if opt_private_key == nil {
+    _build_error = "--sign requires --private-key <file>"
+    return nil
+  }
+  let priv = _read_key_file(opt_private_key, "private key")
+  if priv == nil {
+    _build_error = _crypto_error
+    return nil
+  }
+  if prefix_len > MAX_ATOMIC_BYTES {
+    _build_error = "--sign supports files up to 64 MiB (the part before the trailer is too large)"
+    return nil
+  }
+  let pub = nil
+  try {
+    pub = crypto.ed25519_public_key(priv)
+  } catch e {
+    _build_error = "signing needs C+ >= 1.7.2 built with OpenSSL (" + str(e) + ")"
+    return nil
+  }
+  let prefix_hash = crypto.sha256(fs.read_range(filepath, 0, prefix_len))
+  return {"prefix_hash": prefix_hash, "private": priv, "public": pub}
 }
 
 fn _init_color() {
@@ -528,6 +754,14 @@ fn _trailer_message(code) {
     return "trailer JSON has an unexpected structure"
   } else if code == "too_large" {
     return "trailer payload exceeds the 64 MiB read limit"
+  } else if code == "encrypted" {
+    return "trailer is passphrase-encrypted (supply --passphrase, --passphrase-file, or BYTEMARK_PASSPHRASE)"
+  } else if code == "auth_failed" {
+    return "encrypted trailer authentication failed (wrong passphrase or tampered payload)"
+  } else if code == "signature_invalid" {
+    return "Ed25519 signature does not match the file contents and payload"
+  } else if code == "unsupported" {
+    return "trailer needs a newer C+ (see detail)"
   } else if code == "ok" {
     return "ok"
   }
@@ -549,6 +783,15 @@ fn _validate_payload(d) {
   }
   if d["_checksum"] != nil and type(d["_checksum"]) != "string" {
     return "field '_checksum' is not a string"
+  }
+  if d["_signature"] != nil and type(d["_signature"]) != "string" {
+    return "field '_signature' is not a string"
+  }
+  if d["_public_key"] != nil and type(d["_public_key"]) != "string" {
+    return "field '_public_key' is not a string"
+  }
+  if d["_signature_alg"] != nil and type(d["_signature_alg"]) != "string" {
+    return "field '_signature_alg' is not a string"
   }
   if d["attachments"] != nil {
     if type(d["attachments"]) != "array" {
@@ -572,14 +815,17 @@ fn _corrupt_info(offset, total_bytes, obfuscated, detail) {
     "offset": offset,
     "total_trailer_bytes": total_bytes,
     "obfuscated": obfuscated,
+    "encrypted": false,
     "compressed": false,
+    "signature": "absent",
+    "signature_key": nil,
     "integrity": "corrupt",
     "error": "corrupt",
     "detail": detail
   }
 }
 
-# Extract a bytemark_OBF_V2 / bytemark_RAW_V2 trailer from the end of a file.
+# Extract a bytemark_OBF_V2 / bytemark_RAW_V2 / bytemark_ENC_V3 trailer.
 # Returns an info dictionary, or nil with _trailer_error set. Corrupt but
 # locatable trailers return an info dictionary carrying "error"/"detail".
 fn extract_trailer(filepath) {
@@ -592,7 +838,8 @@ fn extract_trailer(filepath) {
   let footer = fs.read_range(filepath, total_size - FOOTER_LEN, FOOTER_LEN)
   let is_obf = text.starts_with(footer, MAGIC_OBF)
   let is_raw = text.starts_with(footer, MAGIC_RAW)
-  if not is_obf and not is_raw {
+  let is_enc = text.starts_with(footer, MAGIC_ENC)
+  if not is_obf and not is_raw and not is_enc {
     _trailer_error = "not_found"
     return nil
   }
@@ -612,7 +859,10 @@ fn extract_trailer(filepath) {
     "offset": offset,
     "total_trailer_bytes": FOOTER_LEN + payload_len,
     "obfuscated": is_obf,
+    "encrypted": is_enc,
     "compressed": false,
+    "signature": "absent",
+    "signature_key": nil,
     "integrity": "unchecked"
   }
   if payload_len > MAX_ATOMIC_BYTES {
@@ -632,11 +882,52 @@ fn extract_trailer(filepath) {
     }
     info["integrity"] = "ok"
   }
+  if is_enc {
+    if _skip_decrypt {
+      _trailer_error = "encrypted"
+      let skipped = _corrupt_info(offset, FOOTER_LEN + payload_len, false, "encrypted trailer (decryption skipped)")
+      skipped["error"] = "encrypted"
+      skipped["encrypted"] = true
+      skipped["integrity"] = "encrypted"
+      return skipped
+    }
+    let pass = _resolve_passphrase()
+    if pass == nil {
+      _trailer_error = "encrypted"
+      let detail0 = _pass_error
+      if detail0 == "" {
+        detail0 = "no passphrase supplied (use --passphrase, --passphrase-file, or BYTEMARK_PASSPHRASE)"
+      }
+      let locked = _corrupt_info(offset, FOOTER_LEN + payload_len, false, detail0)
+      locked["error"] = "encrypted"
+      locked["encrypted"] = true
+      locked["integrity"] = "encrypted"
+      return locked
+    }
+    let plain = _decrypt_body(stored_payload, pass)
+    if plain == nil {
+      let bad_enc = _corrupt_info(offset, FOOTER_LEN + payload_len, false, _crypto_error)
+      bad_enc["encrypted"] = true
+      if _crypto_error == "auth_failed" {
+        _trailer_error = "auth_failed"
+        bad_enc["error"] = "auth_failed"
+        bad_enc["detail"] = "wrong passphrase or tampered encrypted payload"
+      } else if text.starts_with(_crypto_error, "decryption needs") or text.starts_with(_crypto_error, "key derivation needs") {
+        _trailer_error = "unsupported"
+        bad_enc["error"] = "unsupported"
+      } else {
+        _trailer_error = "corrupt"
+      }
+      return bad_enc
+    }
+    raw_json = plain
+    info["integrity"] = "ok"
+  }
   # Raw payloads are plain JSON. Current ByteMark adds a "_checksum" field
   # (verified after parsing below); legacy raw payloads without the field
   # are accepted unchecked.
-  # Obfuscated compression: zlib streams start with 0x78, JSON with '{'.
-  if is_obf and len(raw_json) > 0 and ord(substr(raw_json, 0, 1)) == 120 {
+  # Obfuscated/encrypted compression: zlib streams start with 0x78, JSON with '{'.
+  if not is_raw and len(raw_json) > 0 and ord(substr(raw_json, 0, 1)) == 120 {
     let decoded = nil
     try {
       decoded = compression_native.zlib_decompress(raw_json)
@@ -662,6 +953,7 @@ fn extract_trailer(filepath) {
     _trailer_error = "invalid_shape"
     let bad = _corrupt_info(offset, FOOTER_LEN + payload_len, is_obf, shape_error)
     bad["error"] = "invalid_shape"
+    bad["encrypted"] = info["encrypted"]
     bad["compressed"] = info["compressed"]
     bad["integrity"] = info["integrity"]
     return bad
@@ -684,6 +976,60 @@ fn extract_trailer(filepath) {
     }
     info["integrity"] = "ok"
   }
+  # Ed25519 signature, when present, covers the file bytes before the
+  # trailer plus the payload JSON without the signature/checksum fields.
+  if parsed["_signature"] != nil {
+    if not _is_hex_len(_lower_ascii(str(parsed["_signature"])), 128) or parsed["_public_key"] == nil or not _is_hex_len(_lower_ascii(str(parsed["_public_key"])), 64) {
+      _trailer_error = "corrupt"
+      let bad_sig0 = _corrupt_info(offset, FOOTER_LEN + payload_len, is_obf, "signature fields are malformed")
+      bad_sig0["encrypted"] = info["encrypted"]
+      bad_sig0["signature"] = "invalid"
+      return bad_sig0
+    }
+    if _skip_decrypt {
+      info["signature"] = "unverified"
+      info["signature_key"] = _lower_ascii(str(parsed["_public_key"]))
+    } else if offset > MAX_ATOMIC_BYTES {
+      _trailer_error = "corrupt"
+      let bad_sig1 = _corrupt_info(offset, FOOTER_LEN + payload_len, is_obf, "signed trailer cannot be verified (file prefix exceeds 64 MiB)")
+      bad_sig1["encrypted"] = info["encrypted"]
+      bad_sig1["signature"] = "unverifiable"
+      return bad_sig1
+    } else {
+      let pub_key = trusted_key_hex != nil and trusted_key_hex or _lower_ascii(str(parsed["_public_key"]))
+      let stripped_sig = {}
+      for k in keys(parsed) {
+        if k != "_signature" and k != "_public_key" and k != "_signature_alg" and k != "_checksum" {
+          stripped_sig[k] = parsed[k]
+        }
+      }
+      let signed_data = SIG_DOMAIN + "\n" + crypto.sha256(fs.read_range(filepath, 0, offset)) + "\n" + json.stringify(stripped_sig)
+      let sig_ok = nil
+      try {
+        sig_ok = crypto.ed25519_verify(pub_key, signed_data, _lower_ascii(str(parsed["_signature"])))
+      } catch e {
+        _trailer_error = "unsupported"
+        let bad_sig2 = _corrupt_info(offset, FOOTER_LEN + payload_len, is_obf, "signature verification needs C+ >= 1.7.2 built with OpenSSL (" + str(e) + ")")
+        bad_sig2["error"] = "unsupported"
+        bad_sig2["encrypted"] = info["encrypted"]
+        bad_sig2["signature"] = "unverifiable"
+        bad_sig2["signature_key"] = pub_key
+        return bad_sig2
+      }
+      if sig_ok != true {
+        _trailer_error = "signature_invalid"
+        let bad_sig3 = _corrupt_info(offset, FOOTER_LEN + payload_len, is_obf, "Ed25519 signature does not match the file contents and payload")
+        bad_sig3["error"] = "signature_invalid"
+        bad_sig3["encrypted"] = info["encrypted"]
+        bad_sig3["compressed"] = info["compressed"]
+        bad_sig3["signature"] = "invalid"
+        bad_sig3["signature_key"] = pub_key
+        return bad_sig3
+      }
+      info["signature"] = trusted_key_hex != nil and "valid_trusted" or "valid_embedded"
+      info["signature_key"] = pub_key
+    }
+  }
   info["data"] = parsed
   _trailer_error = "ok"
   return info
@@ -696,7 +1042,7 @@ fn _quick_trailer_offset(filepath) {
     return nil
   }
   let footer = fs.read_range(filepath, total_size - FOOTER_LEN, FOOTER_LEN)
-  if not text.starts_with(footer, MAGIC_OBF) and not text.starts_with(footer, MAGIC_RAW) {
+  if not text.starts_with(footer, MAGIC_OBF) and not text.starts_with(footer, MAGIC_RAW) and not text.starts_with(footer, MAGIC_ENC) {
     return nil
   }
   let len_str = substr(footer, 16, 8)
@@ -710,18 +1056,48 @@ fn _quick_trailer_offset(filepath) {
   return total_size - FOOTER_LEN - payload_len
 }
 
-# Encode a payload object into a full trailer string. Returns a dictionary
-# {"trailer": ..., "compressed": bool} or nil with _build_error set.
-fn _encode_payload(payload_obj, raw_mode, compress_flag) {
+# Encode a payload object into a full trailer string. mode is "raw",
+# "obfuscated", or "encrypted". sign_ctx (or nil) comes from
+# _make_sign_context. Returns a dictionary
+# {"trailer": ..., "compressed": bool, "mode": ...} or nil with
+# _build_error set.
+fn _encode_payload(payload_obj, mode, compress_flag, sign_ctx) {
   _build_error = ""
-  let plain_json = json.stringify(payload_obj)
+  let raw_mode = mode == "raw"
+  let enc_mode = mode == "encrypted"
+  if compress_flag and raw_mode {
+    _build_error = "--compress cannot be combined with --raw"
+    return nil
+  }
+  # Signing covers the plain payload JSON before any signature fields are
+  # added; the signature fields are then appended to the signed object.
+  let signed_obj = payload_obj
+  if sign_ctx != nil {
+    let plain_base = json.stringify(payload_obj)
+    let sig_data = SIG_DOMAIN + "\n" + sign_ctx["prefix_hash"] + "\n" + plain_base
+    let sig = nil
+    try {
+      sig = crypto.ed25519_sign(sign_ctx["private"], sig_data)
+    } catch e {
+      _build_error = "signing needs C+ >= 1.7.2 built with OpenSSL (" + str(e) + ")"
+      return nil
+    }
+    if sig == nil {
+      _build_error = "signing failed"
+      return nil
+    }
+    signed_obj = {}
+    for k in keys(payload_obj) {
+      signed_obj[k] = payload_obj[k]
+    }
+    signed_obj["_signature_alg"] = "ed25519"
+    signed_obj["_signature"] = sig
+    signed_obj["_public_key"] = sign_ctx["public"]
+  }
+  let plain_json = json.stringify(signed_obj)
   let data_bytes = plain_json
   let compressed = false
   if compress_flag {
-    if raw_mode {
-      _build_error = "--compress requires obfuscated mode (it cannot be combined with --raw)"
-      return nil
-    }
     let packed = nil
     try {
       packed = compression_native.zlib_compress(plain_json)
@@ -739,17 +1115,27 @@ fn _encode_payload(payload_obj, raw_mode, compress_flag) {
   let body = ""
   let magic = ""
   if raw_mode {
-    let obj2 = {
-      "_checksum": substr(crypto.sha256(plain_json), 0, 16),
-      "updated_at": payload_obj["updated_at"],
-      "meta": payload_obj["meta"],
-      "message": payload_obj["message"]
-    }
-    if payload_obj["attachments"] != nil {
-      obj2["attachments"] = payload_obj["attachments"]
+    let obj2 = {"_checksum": substr(crypto.sha256(plain_json), 0, 16)}
+    for k in keys(signed_obj) {
+      obj2[k] = signed_obj[k]
     }
     body = json.stringify(obj2)
     magic = MAGIC_RAW
+  } else if enc_mode {
+    let pass = _resolve_passphrase()
+    if pass == nil {
+      _build_error = _pass_error
+      if _build_error == "" {
+        _build_error = "no passphrase supplied (use --passphrase, --passphrase-file, or BYTEMARK_PASSPHRASE)"
+      }
+      return nil
+    }
+    body = _encrypt_bytes(data_bytes, pass)
+    if body == nil {
+      _build_error = _crypto_error
+      return nil
+    }
+    magic = MAGIC_ENC
   } else {
     body = obfuscate_payload(data_bytes)
     magic = MAGIC_OBF
@@ -758,7 +1144,7 @@ fn _encode_payload(payload_obj, raw_mode, compress_flag) {
     _build_error = "payload is too large for the trailer length field"
     return nil
   }
-  return {"trailer": body + magic + pad8(len(body)), "compressed": compressed}
+  return {"trailer": body + magic + pad8(len(body)), "compressed": compressed, "mode": mode}
 }
 
 fn _resolve_sidecar_path(filepath) {
@@ -780,7 +1166,10 @@ fn _load_sidecar(path) {
     "offset": 0,
     "total_trailer_bytes": size,
     "obfuscated": false,
+    "encrypted": false,
     "compressed": false,
+    "signature": "absent",
+    "signature_key": nil,
     "integrity": "unchecked",
     "sidecar": path
   }
@@ -1088,24 +1477,30 @@ fn _load_hint() {
   return "Run --strip-meta to remove the damaged trailer, then inject again."
 }
 
-fn _mode_preserved(existing, raw_flag, obf_flag) {
+fn _mode_preserved(existing, raw_flag, obf_flag, enc_flag) {
+  if enc_flag {
+    return "encrypted"
+  }
   if raw_flag {
-    return true
+    return "raw"
   }
   if obf_flag {
-    return false
+    return "obfuscated"
   }
   if existing != nil and existing["error"] == nil {
-    return not existing["obfuscated"]
+    if existing["encrypted"] == true {
+      return "encrypted"
+    }
+    return existing["obfuscated"] and "obfuscated" or "raw"
   }
-  return false
+  return "obfuscated"
 }
 
-fn _compress_preserved(existing, compress_flag, raw_mode) {
+fn _compress_preserved(existing, compress_flag, mode) {
   if compress_flag {
     return true
   }
-  if not raw_mode and existing != nil and existing["error"] == nil and existing["compressed"] == true {
+  if mode != "raw" and existing != nil and existing["error"] == nil and existing["compressed"] == true {
     return true
   }
   return false
@@ -1118,9 +1513,15 @@ fn _dest_for(filepath) {
   return filepath
 }
 
-fn _trailer_label(raw_mode, compressed) {
-  if raw_mode {
+fn _trailer_label(mode, compressed) {
+  if mode == "raw" {
     return "Raw, plain JSON"
+  }
+  if mode == "encrypted" {
+    if compressed {
+      return "Encrypted (AES-256-GCM), zlib-compressed"
+    }
+    return "Encrypted (AES-256-GCM, passphrase)"
   }
   if compressed {
     return "Obfuscated, zlib-compressed"
@@ -1130,12 +1531,16 @@ fn _trailer_label(raw_mode, compressed) {
 
 # ---- inject -------------------------------------------------------------------
 
-fn cmd_inject_one(filepath, msg_input, meta_pairs, attach_paths, remove_keys, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag) {
+fn cmd_inject_one(filepath, msg_input, meta_pairs, attach_paths, remove_keys, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag, enc_flag) {
   if msg_input == nil and len(meta_pairs) == 0 and len(attach_paths) == 0 and len(remove_keys) == 0 and not clear_msg and not clear_meta and not clear_attach {
     _fail("nothing to inject: pass --msg, --msg-file, --meta, --attach, --remove, or a --clear-* flag")
     return 1
   }
   if opt_sidecar {
+    if enc_flag or opt_sign {
+      _fail("--encrypt and --sign are not supported with --sidecar; use a trailer instead")
+      return 1
+    }
     let sc_path = _resolve_sidecar_path(filepath)
     let base = _empty_payload()
     let sc_info = _load_sidecar(sc_path)
@@ -1207,9 +1612,19 @@ fn cmd_inject_one(filepath, msg_input, meta_pairs, attach_paths, remove_keys, cl
   if existing != nil {
     replace_offset = existing["offset"]
     if existing["error"] != nil {
+      if existing["encrypted"] == true and not force_mode {
+        _fail("existing trailer in '" + filepath + "' is encrypted and cannot be read: " + existing["detail"])
+        process.write_err("       Supply the correct passphrase, or pass --force to discard it and start over.\n")
+        return 1
+      }
       _warn("existing trailer is unreadable (" + _trailer_message(existing["error"]) + "); it will be replaced.")
     } else {
       payload = _payload_from_data(existing["data"])
+      if existing["signature"] == "valid_embedded" or existing["signature"] == "valid_trusted" {
+        if not opt_sign {
+          _warn("the existing Ed25519 signature does not cover the updated payload and will be removed (pass --sign --private-key to re-sign).")
+        }
+      }
     }
   }
 
@@ -1225,25 +1640,33 @@ fn cmd_inject_one(filepath, msg_input, meta_pairs, attach_paths, remove_keys, cl
     return 1
   }
 
-  let raw_mode = _mode_preserved(existing, raw_flag, obf_flag)
-  let compress = _compress_preserved(existing, compress_flag, raw_mode)
-  let encoded = _encode_payload(_payload_object(payload), raw_mode, compress)
-  if encoded == nil {
-    _fail(_build_error)
-    return 1
-  }
-  let trailer = encoded["trailer"]
+  let mode = _mode_preserved(existing, raw_flag, obf_flag, enc_flag)
+  let compress = _compress_preserved(existing, compress_flag, mode)
   let total_size = fs.size(filepath)
   let prefix_len = total_size
   if replace_offset != nil {
     prefix_len = replace_offset
   }
+  let sign_ctx = nil
+  if opt_sign {
+    sign_ctx = _make_sign_context(filepath, prefix_len)
+    if sign_ctx == nil {
+      _fail(_build_error)
+      return 1
+    }
+  }
+  let encoded = _encode_payload(_payload_object(payload), mode, compress, sign_ctx)
+  if encoded == nil {
+    _fail(_build_error)
+    return 1
+  }
+  let trailer = encoded["trailer"]
   let dest = _dest_for(filepath)
   if opt_dry_run {
     let verb = replace_offset != nil and "update" or "add"
-    print("[dry-run] would " + verb + " a " + str(len(trailer)) + "-byte trailer in '" + dest + "' (mode: " + _trailer_label(raw_mode, encoded["compressed"]) + ")")
+    print("[dry-run] would " + verb + " a " + str(len(trailer)) + "-byte trailer in '" + dest + "' (mode: " + _trailer_label(mode, encoded["compressed"]) + ")")
     if opt_json {
-      print(json.stringify({"file": dest, "status": "dry-run", "action": "inject", "mode": raw_mode and "raw" or "obfuscated", "compressed": encoded["compressed"], "trailer_bytes": len(trailer), "offset": prefix_len}))
+      print(json.stringify({"file": dest, "status": "dry-run", "action": "inject", "mode": mode, "compressed": encoded["compressed"], "trailer_bytes": len(trailer), "offset": prefix_len}))
     }
     return 0
   }
@@ -1254,21 +1677,25 @@ fn cmd_inject_one(filepath, msg_input, meta_pairs, attach_paths, remove_keys, cl
     return 1
   }
   if opt_json {
-    print(json.stringify({"file": dest, "status": "ok", "action": replace_offset != nil and "update" or "inject", "mode": raw_mode and "raw" or "obfuscated", "compressed": encoded["compressed"], "trailer_bytes": len(trailer), "offset": prefix_len}))
+    print(json.stringify({"file": dest, "status": "ok", "action": replace_offset != nil and "update" or "inject", "mode": mode, "compressed": encoded["compressed"], "trailer_bytes": len(trailer), "offset": prefix_len}))
   } else {
     let verb2 = "inserted into"
     if replace_offset != nil {
       verb2 = "updated in"
     }
-    _say(_paint("32", "✓") + " Metadata and message " + verb2 + " '" + dest + "' [" + _trailer_label(raw_mode, encoded["compressed"]) + ", +" + str(len(trailer)) + " bytes].")
+    _say(_paint("32", "✓") + " Metadata and message " + verb2 + " '" + dest + "' [" + _trailer_label(mode, encoded["compressed"]) + ", +" + str(len(trailer)) + " bytes].")
   }
   return 0
 }
 
 # ---- edit (remove / clear without a full inject) --------------------------------
 
-fn cmd_edit_one(filepath, remove_keys, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag) {
+fn cmd_edit_one(filepath, remove_keys, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag, enc_flag) {
   if opt_sidecar {
+    if enc_flag or opt_sign {
+      _fail("--encrypt and --sign are not supported with --sidecar; use a trailer instead")
+      return 1
+    }
     let sc_path2 = _resolve_sidecar_path(filepath)
     let sc_info2 = _load_sidecar(sc_path2)
     if sc_info2 == nil {
@@ -1336,6 +1763,11 @@ fn cmd_edit_one(filepath, remove_keys, clear_msg, clear_meta, clear_attach, raw_
     _warn("existing trailer is unreadable (" + _trailer_message(info["error"]) + "); it will be replaced.")
   } else {
     payload = _payload_from_data(info["data"])
+    if info["signature"] == "valid_embedded" or info["signature"] == "valid_trusted" {
+      if not opt_sign {
+        _warn("the existing Ed25519 signature does not cover the updated payload and will be removed (pass --sign --private-key to re-sign).")
+      }
+    }
   }
   let applied4 = false
   try {
@@ -1348,18 +1780,26 @@ fn cmd_edit_one(filepath, remove_keys, clear_msg, clear_meta, clear_attach, raw_
     _fail(_build_error)
     return 1
   }
-  let raw_mode = _mode_preserved(info, raw_flag, obf_flag)
-  let compress = _compress_preserved(info, compress_flag, raw_mode)
-  let encoded = _encode_payload(_payload_object(payload), raw_mode, compress)
+  let mode = _mode_preserved(info, raw_flag, obf_flag, enc_flag)
+  let compress = _compress_preserved(info, compress_flag, mode)
+  let sign_ctx2 = nil
+  if opt_sign {
+    sign_ctx2 = _make_sign_context(filepath, replace_offset)
+    if sign_ctx2 == nil {
+      _fail(_build_error)
+      return 1
+    }
+  }
+  let encoded = _encode_payload(_payload_object(payload), mode, compress, sign_ctx2)
   if encoded == nil {
     _fail(_build_error)
     return 1
   }
   let dest = _dest_for(filepath)
   if opt_dry_run {
-    print("[dry-run] would rewrite the trailer in '" + dest + "' (" + str(len(encoded["trailer"])) + " bytes, mode: " + _trailer_label(raw_mode, encoded["compressed"]) + ")")
+    print("[dry-run] would rewrite the trailer in '" + dest + "' (" + str(len(encoded["trailer"])) + " bytes, mode: " + _trailer_label(mode, encoded["compressed"]) + ")")
     if opt_json {
-      print(json.stringify({"file": dest, "status": "dry-run", "action": "edit", "mode": raw_mode and "raw" or "obfuscated", "compressed": encoded["compressed"], "trailer_bytes": len(encoded["trailer"]), "offset": replace_offset}))
+      print(json.stringify({"file": dest, "status": "dry-run", "action": "edit", "mode": mode, "compressed": encoded["compressed"], "trailer_bytes": len(encoded["trailer"]), "offset": replace_offset}))
     }
     return 0
   }
@@ -1370,7 +1810,7 @@ fn cmd_edit_one(filepath, remove_keys, clear_msg, clear_meta, clear_attach, raw_
     return 1
   }
   if opt_json {
-    print(json.stringify({"file": dest, "status": "ok", "action": "edit", "mode": raw_mode and "raw" or "obfuscated", "compressed": encoded["compressed"], "trailer_bytes": len(encoded["trailer"]), "offset": replace_offset}))
+    print(json.stringify({"file": dest, "status": "ok", "action": "edit", "mode": mode, "compressed": encoded["compressed"], "trailer_bytes": len(encoded["trailer"]), "offset": replace_offset}))
   } else {
     _say(_paint("32", "✓") + " Updated metadata in '" + dest + "'.")
   }
@@ -1407,7 +1847,15 @@ fn cmd_read_one(filepath) {
       print(json.stringify({"file": filepath, "status": info["error"], "detail": detail, "offset": info["offset"], "trailer_bytes": info["total_trailer_bytes"]}))
     } else {
       print(_paint("1;36", "=== METADATA & MESSAGE (" + filepath + ") ==="))
-      print(_paint("2", "Status") + "        : " + _paint("31;1", "CORRUPT"))
+      let status_text = "CORRUPT"
+      if info["error"] == "encrypted" {
+        status_text = "ENCRYPTED"
+      } else if info["error"] == "auth_failed" {
+        status_text = "AUTHENTICATION FAILED"
+      } else if info["error"] == "signature_invalid" {
+        status_text = "SIGNATURE INVALID"
+      }
+      print(_paint("2", "Status") + "        : " + _paint("31;1", status_text))
       print(_paint("2", "Detail") + "        : " + detail)
       print(_paint("2", "Byte offset") + "   : " + str(info["offset"]) + " (trailer size: " + str(info["total_trailer_bytes"]) + " bytes)")
       print("")
@@ -1433,6 +1881,9 @@ fn cmd_read_one(filepath) {
   if opt_sidecar {
     mode_name = "sidecar"
     mode_text = "Sidecar (plain JSON file)"
+  } else if info["encrypted"] == true {
+    mode_name = "encrypted"
+    mode_text = "Encrypted (AES-256-GCM, passphrase)"
   } else if not info["obfuscated"] {
     mode_name = "raw"
     mode_text = "Raw (plain JSON)"
@@ -1443,6 +1894,11 @@ fn cmd_read_one(filepath) {
   let integrity_text = "Unchecked (legacy raw payload without checksum)"
   if opt_sidecar {
     integrity_text = "Unchecked (sidecar files carry no checksum)"
+  } else if info["encrypted"] == true and info["integrity"] == "ok" {
+    integrity_text = "OK (AES-GCM authentication verified)"
+    if info["compressed"] == true {
+      integrity_text = "OK (AES-GCM authentication verified, zlib-compressed)"
+    }
   } else if info["integrity"] == "ok" {
     integrity_text = "OK (checksum verified)"
     if info["compressed"] == true {
@@ -1463,7 +1919,10 @@ fn cmd_read_one(filepath) {
       "status": "ok",
       "mode": mode_name,
       "compressed": info["compressed"] == true,
+      "encrypted": info["encrypted"] == true,
       "integrity": info["integrity"],
+      "signature": info["signature"] == nil and "absent" or info["signature"],
+      "signature_key": info["signature_key"],
       "updated_at": updated,
       "meta": meta,
       "message": message,
@@ -1496,6 +1955,11 @@ fn cmd_read_one(filepath) {
   }
   print(_paint("2", "Mode") + "         : " + mode_text)
   print(_paint("2", "Integrity") + "    : " + _paint("32", "✓") + " " + integrity_text)
+  if info["signature"] == "valid_embedded" or info["signature"] == "valid_trusted" {
+    let fp = substr(crypto.sha256(crypto.hex_decode(info["signature_key"])), 0, 16)
+    let trusted_note = info["signature"] == "valid_trusted" and " (trusted key)" or " (embedded key)"
+    print(_paint("2", "Signature") + "    : " + _paint("32", "✓") + " Ed25519 valid" + trusted_note + ", key " + fp)
+  }
   if updated != "" {
     print(_paint("2", "Stored at") + "    : " + updated)
   }
@@ -1702,6 +2166,8 @@ fn cmd_verify_one(filepath) {
   let mode_name2 = "obfuscated"
   if opt_sidecar {
     mode_name2 = "sidecar"
+  } else if info["encrypted"] == true {
+    mode_name2 = "encrypted"
   } else if not info["obfuscated"] {
     mode_name2 = "raw"
   }
@@ -1712,7 +2178,10 @@ fn cmd_verify_one(filepath) {
       "ok": true,
       "mode": mode_name2,
       "compressed": info["compressed"] == true,
+      "encrypted": info["encrypted"] == true,
       "integrity": info["integrity"],
+      "signature": info["signature"] == nil and "absent" or info["signature"],
+      "signature_key": info["signature_key"],
       "offset": info["offset"],
       "trailer_bytes": info["total_trailer_bytes"]
     }))
@@ -1721,7 +2190,11 @@ fn cmd_verify_one(filepath) {
     if opt_sidecar {
       what = "sidecar metadata OK"
     }
-    print(_paint("32", "✓") + " '" + filepath + "': " + what + " (" + mode_name2 + ", integrity: " + info["integrity"] + ").")
+    let sig_note = ""
+    if info["signature"] == "valid_embedded" or info["signature"] == "valid_trusted" {
+      sig_note = ", signature: valid"
+    }
+    print(_paint("32", "✓") + " '" + filepath + "': " + what + " (" + mode_name2 + ", integrity: " + info["integrity"] + sig_note + ").")
   }
   return 0
 }
@@ -1968,6 +2441,7 @@ fn _scan_collect(dir, recursive, out) {
 }
 
 fn cmd_scan_one(target) {
+  _skip_decrypt = true
   let paths = []
   if fs.is_file(target) {
     let info = extract_trailer(target)
@@ -1978,6 +2452,7 @@ fn cmd_scan_one(target) {
     _scan_collect(target, opt_recursive, paths)
   } else {
     _fail("'" + target + "' is neither a file nor a directory")
+    _skip_decrypt = false
     return 1
   }
   let sorted = _sorted_strings(paths)
@@ -1989,13 +2464,17 @@ fn cmd_scan_one(target) {
     if info["data"] != nil and info["data"]["updated_at"] != nil {
       updated = info["data"]["updated_at"]
     }
-    if not info["obfuscated"] {
+    if info["encrypted"] == true {
+      mode_name = "encrypted"
+    } else if not info["obfuscated"] {
       mode_name = "raw"
     }
     push(rows, {
       "file": path,
       "status": info["error"] == nil and "ok" or info["error"],
       "mode": mode_name,
+      "encrypted": info["encrypted"] == true,
+      "signature": info["signature"] == nil and "absent" or info["signature"],
       "compressed": info["compressed"] == true,
       "offset": info["offset"],
       "trailer_bytes": info["total_trailer_bytes"],
@@ -2004,20 +2483,25 @@ fn cmd_scan_one(target) {
   }
   if opt_json {
     print(json.stringify({"target": target, "status": "ok", "recursive": opt_recursive, "count": len(rows), "files": rows}))
+    _skip_decrypt = false
     return 0
   }
   if len(rows) == 0 {
     print("No files with ByteMark trailers found under '" + target + "'.")
+    _skip_decrypt = false
     return 0
   }
   for row in rows {
     let line = "  " + row["file"] + "  [" + row["mode"] + "]  trailer " + str(row["trailer_bytes"]) + " bytes at offset " + str(row["offset"])
-    if row["status"] != "ok" {
+    if row["status"] == "encrypted" {
+      line += "  " + _paint("33", "ENCRYPTED")
+    } else if row["status"] != "ok" {
       line += "  " + _paint("31;1", "CORRUPT (" + row["status"] + ")")
     }
     print(line)
   }
   print("Found " + str(len(rows)) + " file(s) with ByteMark trailers under '" + target + "'.")
+  _skip_decrypt = false
   return 0
 }
 
@@ -2161,6 +2645,50 @@ fn cmd_view_one(filepath, tool, mode, count) {
   return 0
 }
 
+# ---- keygen -----------------------------------------------------------------------
+
+fn cmd_keygen(priv_path) {
+  if fs.exists(priv_path) and not force_mode {
+    _fail("private key file '" + priv_path + "' already exists (pass --force to overwrite)")
+    return 1
+  }
+  let kp = nil
+  try {
+    kp = crypto.ed25519_keygen()
+  } catch e {
+    _fail("key generation needs C+ >= 1.7.2 built with OpenSSL (" + str(e) + ")")
+    return 1
+  }
+  if kp == nil or kp["private"] == nil {
+    _fail("key generation failed")
+    return 1
+  }
+  let pub_path = priv_path + ".pub"
+  if fs.exists(pub_path) and not force_mode {
+    _fail("public key file '" + pub_path + "' already exists (pass --force to overwrite)")
+    return 1
+  }
+  try {
+    fs.write_atomic(priv_path, kp["private"] + "\n")
+    fs.chmod(priv_path, 384)
+    fs.write_atomic(pub_path, kp["public"] + "\n")
+  } catch e {
+    _fail("could not write key files: " + str(e))
+    return 1
+  }
+  let fp = substr(crypto.sha256(crypto.hex_decode(kp["public"])), 0, 16)
+  if opt_json {
+    print(json.stringify({"status": "ok", "action": "keygen", "private_key": priv_path, "public_key": pub_path, "public": kp["public"], "fingerprint": fp}))
+  } else {
+    _say(_paint("32", "✓") + " Ed25519 key pair written.")
+    _say("  Private key : " + priv_path + " (mode 0600, keep secret)")
+    _say("  Public key  : " + pub_path)
+    _say("  Public      : " + kp["public"])
+    _say("  Fingerprint : " + fp)
+  }
+  return 0
+}
+
 # ---- usage ------------------------------------------------------------------------
 
 fn usage() {
@@ -2184,6 +2712,7 @@ fn usage() {
   print("  bytemark <file> --verify                 check trailer integrity")
   print("  bytemark <file> --strip-meta             remove trailer, restoring the original bytes")
   print("  bytemark <dir>  --scan [--recursive]     list files that carry a trailer")
+  print("  bytemark --keygen <private-file>         generate an Ed25519 signing key pair")
   print("")
   print("Inject options:")
   print("  --msg <text>            message text")
@@ -2192,7 +2721,14 @@ fn usage() {
   print("  --attach <path>         attach a binary file, repeatable")
   print("  --raw                   store the payload as plain JSON (with checksum)")
   print("  --obfuscate             force obfuscated storage when updating")
-  print("  --compress              zlib-compress the payload (obfuscated mode only)")
+  print("  --compress              zlib-compress the payload (obfuscated/encrypted only)")
+  print("  --encrypt               store the payload AES-256-GCM encrypted (passphrase, C+ >= 1.7.2)")
+  print("  --passphrase <text>     passphrase for --encrypt (visible in process list; prefer file/env)")
+  print("  --passphrase-file <p>   read the passphrase from a file (first line)")
+  print("  --sign                  attach an Ed25519 signature over file bytes + payload")
+  print("  --private-key <file>    private key file for --sign (see --keygen)")
+  print("  --trusted-key <file>    public key file to verify signatures against")
+  print("  --keygen <private-file> generate an Ed25519 key pair (also writes <file>.pub)")
   print("")
   print("Options:")
   print("  --force                 allow risky container formats / replace unreadable trailers")
@@ -2266,6 +2802,7 @@ let remove_list = []
 let search_query = nil
 let get_key = nil
 let extract_target = nil
+let keygen_path = nil
 let raw_flag = false
 let obf_flag = false
 let compress_flag = false
@@ -2274,7 +2811,7 @@ let clear_meta = false
 let clear_attach = false
 let edit_requested = false
 
-let bare_flags = ["--inject", "--read-meta", "--strip-meta", "--verify", "--scan", "--list", "--raw", "--obfuscate", "--compress", "--force", "--quiet", "--json", "--dry-run", "--backup", "--case-sensitive", "--regex", "--recursive", "--clear-msg", "--clear-meta", "--clear-attachments", "--no-color", "--no-preserve-times", "--help", "--version"]
+let bare_flags = ["--inject", "--read-meta", "--strip-meta", "--verify", "--scan", "--list", "--raw", "--obfuscate", "--compress", "--encrypt", "--sign", "--force", "--quiet", "--json", "--dry-run", "--backup", "--case-sensitive", "--regex", "--recursive", "--clear-msg", "--clear-meta", "--clear-attachments", "--no-color", "--no-preserve-times", "--help", "--version"]
 
 let i = 0
 let no_flags = false
@@ -2331,6 +2868,12 @@ while i < argc() {
   } else if not no_flags and name == "--compress" {
     compress_flag = true
     i += 1
+  } else if not no_flags and name == "--encrypt" {
+    opt_encrypt = true
+    i += 1
+  } else if not no_flags and name == "--sign" {
+    opt_sign = true
+    i += 1
   } else if not no_flags and name == "--force" {
     force_mode = true
     i += 1
@@ -2383,7 +2926,7 @@ while i < argc() {
       opt_sidecar_path = inline_val
     }
     i += 1
-  } else if not no_flags and (name == "--msg" or name == "--msg-file" or name == "--meta" or name == "--attach" or name == "--remove" or name == "--get" or name == "--search" or name == "--extract" or name == "--output" or name == "--tool" or name == "--color" or name == "--head" or name == "--tail") {
+  } else if not no_flags and (name == "--msg" or name == "--msg-file" or name == "--meta" or name == "--attach" or name == "--remove" or name == "--get" or name == "--search" or name == "--extract" or name == "--output" or name == "--tool" or name == "--color" or name == "--head" or name == "--tail" or name == "--passphrase" or name == "--passphrase-file" or name == "--private-key" or name == "--trusted-key" or name == "--keygen") {
     let value = inline_val
     let consumed = 1
     if not has_inline {
@@ -2452,6 +2995,37 @@ while i < argc() {
         exit(1)
       }
       opt_color = value
+    } else if name == "--passphrase" {
+      if value == "" {
+        _fail("option '--passphrase' must not be empty")
+        exit(1)
+      }
+      opt_passphrase = value
+    } else if name == "--passphrase-file" {
+      if value == "" {
+        _fail("option '--passphrase-file' requires a non-empty path")
+        exit(1)
+      }
+      opt_passphrase_file = value
+    } else if name == "--private-key" {
+      if value == "" {
+        _fail("option '--private-key' requires a non-empty path")
+        exit(1)
+      }
+      opt_private_key = value
+    } else if name == "--trusted-key" {
+      if value == "" {
+        _fail("option '--trusted-key' requires a non-empty path")
+        exit(1)
+      }
+      opt_trusted_key = value
+    } else if name == "--keygen" {
+      if value == "" {
+        _fail("option '--keygen' requires a non-empty path")
+        exit(1)
+      }
+      action = "keygen"
+      keygen_path = value
     } else if name == "--head" or name == "--tail" {
       if view_mode != nil {
         _fail("pass only one of --head or --tail")
@@ -2477,13 +3051,33 @@ while i < argc() {
 
 _init_color()
 
-if len(files) == 0 {
+if len(files) == 0 and action != "keygen" {
   _fail("target file is missing")
   usage()
   exit(1)
 }
+if action == "keygen" and len(files) > 0 {
+  _fail("--keygen takes no target file")
+  exit(1)
+}
 if opt_sidecar and opt_output != nil {
   _fail("--sidecar cannot be combined with --output")
+  exit(1)
+}
+if opt_encrypt and (raw_flag or obf_flag) {
+  _fail("--encrypt cannot be combined with --raw or --obfuscate")
+  exit(1)
+}
+if opt_sidecar and opt_encrypt {
+  _fail("--encrypt cannot be combined with --sidecar")
+  exit(1)
+}
+if opt_sidecar and opt_sign {
+  _fail("--sign cannot be combined with --sidecar")
+  exit(1)
+}
+if opt_private_key != nil and not opt_sign {
+  _fail("--private-key requires --sign")
   exit(1)
 }
 if opt_recursive and action != "scan" {
@@ -2508,11 +3102,26 @@ if (msg_input != nil or msg_file != nil or len(meta_list) > 0 or len(attach_list
   _fail("--msg, --msg-file, --meta and --attach require --inject")
   exit(1)
 }
+if opt_sign and action != "inject" and action != "edit" {
+  _fail("--sign requires --inject or an edit (--remove/--clear-*)")
+  exit(1)
+}
+if opt_encrypt and action != "inject" and action != "edit" {
+  _fail("--encrypt requires --inject or an edit (--remove/--clear-*)")
+  exit(1)
+}
+if opt_trusted_key != nil {
+  trusted_key_hex = _read_key_file(opt_trusted_key, "trusted key")
+  if trusted_key_hex == nil {
+    _fail(_crypto_error)
+    exit(1)
+  }
+}
 if opt_sidecar and (raw_flag or compress_flag) {
   _warn("--raw/--compress have no effect with --sidecar and are ignored.")
 }
 
-if action != "scan" {
+if action != "scan" and action != "keygen" {
   for f in files {
     if f == "-" {
       _fail("'-' is only supported as a --msg-file value")
@@ -2542,7 +3151,9 @@ if action == "inject" and msg_file == "-" {
 }
 
 let final_status = 0
-if action == "scan" {
+if action == "keygen" {
+  final_status = cmd_keygen(keygen_path)
+} else if action == "scan" {
   final_status = cmd_scan_one(files[0])
 } else if action == "view" {
   for f in files {
@@ -2555,7 +3166,7 @@ if action == "scan" {
   for f in files {
     let rc = 0
     if action == "inject" {
-      rc = cmd_inject_one(f, msg_input, meta_list, attach_list, remove_list, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag)
+      rc = cmd_inject_one(f, msg_input, meta_list, attach_list, remove_list, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag, opt_encrypt)
     } else if action == "read" {
       rc = cmd_read_one(f)
     } else if action == "search" {
@@ -2567,7 +3178,7 @@ if action == "scan" {
     } else if action == "strip" {
       rc = cmd_strip_one(f)
     } else if action == "edit" {
-      rc = cmd_edit_one(f, remove_list, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag)
+      rc = cmd_edit_one(f, remove_list, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag, opt_encrypt)
     } else if action == "extract" {
       rc = cmd_extract_one(f, extract_target)
     }

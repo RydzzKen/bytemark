@@ -24,6 +24,14 @@
 #   * --sign attaches an Ed25519 signature (_signature/_public_key fields)
 #     over the file bytes before the trailer plus the payload JSON, so any
 #     change to either one is detected. --keygen creates a key pair.
+#
+# --stego (P4) instead embeds bits in carrier-byte LSBs (24/32-bit BMP
+# pixel data or PCM WAV samples). The file size never changes and there is
+# no trailer or magic to find. A passphrase is mandatory: it seeds the bit
+# positions and the AES-256-GCM key, so a wrong passphrase looks exactly
+# like a clean file. This hides payloads from casual inspection only; it
+# is fragile (any re-encode destroys it) and the original LSBs are lost
+# when a payload is stripped.
 
 import "fs"
 import "shell"
@@ -35,13 +43,15 @@ import "crypto"
 import "regex"
 import "compression_native"
 
-let VERSION_STR = "1.3.0"
+let VERSION_STR = "1.4.0"
 let MAGIC_OBF = "bytemark_OBF_V2:"
 let MAGIC_RAW = "bytemark_RAW_V2:"
 let MAGIC_ENC = "bytemark_ENC_V3:"
 let ENC_ITERATIONS = 600000
 let ENC_AAD = "bytemark-enc-v3"
 let SIG_DOMAIN = "bytemark-sig-v1"
+let STEGO_AAD = "bytemark-stego-v1"
+let STEGO_BOOT_BYTES = 48
 let FOOTER_LEN = 24   # 16-byte magic + 8-digit payload length
 let OBF_PEPPER = "bytemark::cplus-1.5.4::shield"
 let MAX_ATOMIC_BYTES = 64 * 1024 * 1024
@@ -72,6 +82,7 @@ let opt_sidecar_path = nil
 let opt_passphrase = nil
 let opt_passphrase_file = nil
 let opt_encrypt = false
+let opt_stego = false
 let opt_sign = false
 let opt_private_key = nil
 let opt_trusted_key = nil
@@ -195,6 +206,7 @@ fn _is_tty_fd(fd) {
 }
 
 let _crypto_error = ""
+let _stego_error = ""
 
 fn _is_hex_len(s, n) {
   if len(s) != n {
@@ -710,6 +722,12 @@ fn _detect_format(filepath) {
   if text.starts_with(head, crypto.hex_decode("ffd8ff")) {
     return "jpeg"
   }
+  if text.starts_with(head, "BM") {
+    return "bmp"
+  }
+  if text.starts_with(head, crypto.hex_decode("52494646")) and len(head) >= 12 and substr(head, 8, 4) == "WAVE" {
+    return "wav"
+  }
   if text.starts_with(head, crypto.hex_decode("47494638")) {
     return "gif"
   }
@@ -730,6 +748,8 @@ fn _format_label(fmt) {
   if fmt == "png" { return "PNG" }
   if fmt == "jpeg" { return "JPEG" }
   if fmt == "gif" { return "GIF" }
+  if fmt == "bmp" { return "BMP" }
+  if fmt == "wav" { return "WAV" }
   if fmt == "elf" { return "ELF" }
   return "unknown"
 }
@@ -762,6 +782,8 @@ fn _trailer_message(code) {
     return "Ed25519 signature does not match the file contents and payload"
   } else if code == "unsupported" {
     return "trailer needs a newer C+ (see detail)"
+  } else if code == "stego_unsupported" {
+    return "--stego supports BMP (24/32-bit) and WAV (PCM) carrier files only"
   } else if code == "ok" {
     return "ok"
   }
@@ -816,6 +838,7 @@ fn _corrupt_info(offset, total_bytes, obfuscated, detail) {
     "total_trailer_bytes": total_bytes,
     "obfuscated": obfuscated,
     "encrypted": false,
+    "stego": false,
     "compressed": false,
     "signature": "absent",
     "signature_key": nil,
@@ -860,6 +883,7 @@ fn extract_trailer(filepath) {
     "total_trailer_bytes": FOOTER_LEN + payload_len,
     "obfuscated": is_obf,
     "encrypted": is_enc,
+    "stego": false,
     "compressed": false,
     "signature": "absent",
     "signature_key": nil,
@@ -1167,6 +1191,7 @@ fn _load_sidecar(path) {
     "total_trailer_bytes": size,
     "obfuscated": false,
     "encrypted": false,
+    "stego": false,
     "compressed": false,
     "signature": "absent",
     "signature_key": nil,
@@ -1205,10 +1230,491 @@ fn _load_sidecar(path) {
 }
 
 fn _load_unified(filepath) {
+  if opt_stego {
+    return _extract_stego(filepath)
+  }
   if opt_sidecar {
     return _load_sidecar(_resolve_sidecar_path(filepath))
   }
   return extract_trailer(filepath)
+}
+
+# ---- steganographic LSB carrier (--stego) -------------------------------------
+#
+# Bits are embedded in the least significant bit of carrier bytes (BMP
+# pixel array or WAV PCM data), in a pseudorandom stride order derived
+# from the passphrase and immutable header bytes. The first 48 embedded
+# bytes are a whitened bootstrap (check bytes, version/flags, payload
+# length, iterations, salt, nonce); the encrypted payload follows. A
+# wrong passphrase fails the bootstrap check and looks like a clean file.
+
+fn _parse_le16(s) {
+  return ord(substr(s, 0, 1)) + ord(substr(s, 1, 1)) * 256
+}
+
+fn _parse_le32(s) {
+  return ord(substr(s, 0, 1)) + ord(substr(s, 1, 1)) * 256 + ord(substr(s, 2, 1)) * 65536 + ord(substr(s, 3, 1)) * 16777216
+}
+
+fn _gcd(a, b) {
+  while b != 0 {
+    let t = a % b
+    a = b
+    b = t
+  }
+  return a
+}
+
+fn _u32_from_hash(hexstr) {
+  return _parse_be32(crypto.hex_decode(substr(hexstr, 0, 8)))
+}
+
+fn _floor_div8(n) {
+  return (n - n % 8) / 8
+}
+
+fn _xor_with_seed(data, seed) {
+  let total = len(data)
+  let out = ""
+  let counter = 0
+  let offset = 0
+  while offset < total {
+    let key_bytes = crypto.hex_decode(crypto.sha256(seed + ":" + str(counter)))
+    let block_len = 32
+    if total - offset < 32 {
+      block_len = total - offset
+    }
+    out += crypto.xor(substr(data, offset, block_len), key_bytes)
+    offset += block_len
+    counter += 1
+  }
+  return out
+}
+
+fn _stego_carrier(host) {
+  _stego_error = ""
+  let n = len(host)
+  if n >= 54 and substr(host, 0, 2) == "BM" {
+    let dib = _parse_le32(substr(host, 14, 4))
+    if dib < 40 {
+      _stego_error = "BMP header is not a BITMAPINFOHEADER or newer"
+      return nil
+    }
+    let planes = _parse_le16(substr(host, 26, 2))
+    let bpp = _parse_le16(substr(host, 28, 2))
+    let comp = _parse_le32(substr(host, 30, 4))
+    if planes != 1 or comp != 0 {
+      _stego_error = "only uncompressed BMP files are supported carriers"
+      return nil
+    }
+    if bpp != 24 and bpp != 32 {
+      _stego_error = "--stego supports 24/32-bit BMP files only (found " + str(bpp) + "-bit)"
+      return nil
+    }
+    let offbits = _parse_le32(substr(host, 10, 4))
+    if offbits < 54 or offbits >= n {
+      _stego_error = "BMP pixel data offset is outside the file"
+      return nil
+    }
+    return {"format": "BMP", "offset": offbits, "length": n - offbits}
+  }
+  if n >= 12 and substr(host, 0, 4) == "RIFF" and substr(host, 8, 4) == "WAVE" {
+    let pos = 12
+    let fmt_ok = false
+    while pos + 8 <= n {
+      let cid = substr(host, pos, 4)
+      let csize = _parse_le32(substr(host, pos + 4, 4))
+      let cstart = pos + 8
+      if csize < 0 or cstart + csize > n {
+        _stego_error = "WAV chunk '" + cid + "' extends past the end of the file"
+        return nil
+      }
+      if cid == "fmt " {
+        if csize < 16 {
+          _stego_error = "WAV fmt chunk is too small"
+          return nil
+        }
+        let afmt = _parse_le16(substr(host, cstart, 2))
+        let bits = _parse_le16(substr(host, cstart + 14, 2))
+        if afmt != 1 {
+          _stego_error = "--stego supports PCM WAV files only"
+          return nil
+        }
+        if bits != 8 and bits != 16 and bits != 24 and bits != 32 {
+          _stego_error = "--stego supports 8/16/24/32-bit PCM WAV files only (found " + str(bits) + "-bit)"
+          return nil
+        }
+        fmt_ok = true
+      } else if cid == "data" {
+        if not fmt_ok {
+          _stego_error = "WAV data chunk appears before the fmt chunk"
+          return nil
+        }
+        return {"format": "WAV", "offset": cstart, "length": csize}
+      }
+      pos = cstart + csize + csize % 2
+    }
+    _stego_error = "no WAV data chunk found"
+    return nil
+  }
+  _stego_error = "not a BMP or WAV carrier file"
+  return nil
+}
+
+fn _stego_sequence(host, carrier, passphrase) {
+  let cap = carrier["length"]
+  let seed = "bytemark-stego-v1\n" + passphrase + "\n" + str(cap) + "\n" + crypto.sha256(substr(host, 0, carrier["offset"]))
+  let start = _u32_from_hash(crypto.sha256(seed + "\nstart")) % cap
+  let step = _u32_from_hash(crypto.sha256(seed + "\nstep")) % cap
+  let st = step
+  if st == 0 {
+    st = 1
+  }
+  while _gcd(st, cap) != 1 {
+    st += 1
+    if st >= cap {
+      st = 1
+    }
+  }
+  return {"start": start, "step": st, "capacity": cap}
+}
+
+fn _stego_read_bits(host, carrier, seq, first_bit, bit_count) {
+  let out = ""
+  let acc = 0
+  let have = 0
+  let pos = (seq["start"] + first_bit * seq["step"]) % seq["capacity"]
+  let k = 0
+  while k < bit_count {
+    let bit = ord(substr(host, carrier["offset"] + pos, 1)) % 2
+    acc = acc * 2 + bit
+    have += 1
+    if have == 8 {
+      out += chr(acc)
+      acc = 0
+      have = 0
+    }
+    pos += seq["step"]
+    if pos >= seq["capacity"] {
+      pos -= seq["capacity"]
+    }
+    k += 1
+  }
+  return out
+}
+
+fn _stego_fill_bits(host, carrier, seq, first_bit, bit_count, bits_bytes, changes) {
+  let pos = (seq["start"] + first_bit * seq["step"]) % seq["capacity"]
+  let byte_idx = 0
+  let divisor = 128
+  let curbyte = 0
+  if bit_count > 0 {
+    curbyte = ord(substr(bits_bytes, 0, 1))
+  }
+  let k = 0
+  while k < bit_count {
+    let bit = (curbyte / divisor) % 2
+    let at = carrier["offset"] + pos
+    let v = ord(substr(host, at, 1))
+    changes[str(pos)] = chr(v - v % 2 + bit)
+    pos += seq["step"]
+    if pos >= seq["capacity"] {
+      pos -= seq["capacity"]
+    }
+    divisor /= 2
+    if divisor == 0 {
+      divisor = 128
+      byte_idx += 1
+      if byte_idx < len(bits_bytes) {
+        curbyte = ord(substr(bits_bytes, byte_idx, 1))
+      }
+    }
+    k += 1
+  }
+  return changes
+}
+
+fn _stego_apply_changes(host, carrier, changes) {
+  let out = ""
+  let last = 0
+  let rel = 0
+  while rel < carrier["length"] {
+    let nv = changes[str(rel)]
+    if nv != nil {
+      let at = carrier["offset"] + rel
+      out += substr(host, last, at - last)
+      out += nv
+      last = at + 1
+    }
+    rel += 1
+  }
+  out += substr(host, last, len(host) - last)
+  return out
+}
+
+fn _stego_check(passphrase) {
+  return crypto.hex_decode(substr(crypto.sha256("bytemark-stego-v1-check\n" + passphrase), 0, 16))
+}
+
+fn _stego_read_bootstrap(host, carrier, passphrase) {
+  _stego_error = ""
+  if carrier["length"] < STEGO_BOOT_BYTES * 8 {
+    return nil
+  }
+  let seq = _stego_sequence(host, carrier, passphrase)
+  let enc = _stego_read_bits(host, carrier, seq, 0, STEGO_BOOT_BYTES * 8)
+  let plain = _xor_with_seed(enc, "bytemark-stego-v1-bootstrap\n" + passphrase)
+  if substr(plain, 0, 8) != _stego_check(passphrase) {
+    return nil
+  }
+  return {
+    "seq": seq,
+    "version": ord(substr(plain, 8, 1)),
+    "flags": ord(substr(plain, 9, 1)),
+    "payload_len": _parse_be32(substr(plain, 10, 4)),
+    "iterations": _parse_be32(substr(plain, 14, 4)),
+    "salt": substr(plain, 18, 16),
+    "nonce": substr(plain, 34, 12)
+  }
+}
+
+fn _stego_encrypt_raw(plain_bytes, passphrase, salt, nonce, iterations) {
+  _crypto_error = ""
+  let key_hex = _derive_key_hex(passphrase, salt, iterations)
+  if key_hex == nil {
+    return nil
+  }
+  let enc = nil
+  try {
+    enc = crypto.aes_gcm_encrypt(key_hex, crypto.hex_encode(nonce), plain_bytes, STEGO_AAD)
+  } catch e {
+    _crypto_error = "encryption needs C+ >= 1.7.2 built with OpenSSL (" + str(e) + ")"
+    return nil
+  }
+  if enc == nil {
+    _crypto_error = "encryption failed"
+    return nil
+  }
+  return crypto.hex_decode(enc["ciphertext"]) + crypto.hex_decode(enc["tag"])
+}
+
+fn _stego_decrypt_raw(blob, passphrase, salt, nonce, iterations) {
+  _crypto_error = ""
+  if len(blob) < 16 {
+    _crypto_error = "steganographic payload is malformed"
+    return nil
+  }
+  let key_hex = _derive_key_hex(passphrase, salt, iterations)
+  if key_hex == nil {
+    return nil
+  }
+  let plain = nil
+  try {
+    plain = crypto.aes_gcm_decrypt(key_hex, crypto.hex_encode(nonce), crypto.hex_encode(substr(blob, 0, len(blob) - 16)), crypto.hex_encode(substr(blob, len(blob) - 16, 16)), STEGO_AAD)
+  } catch e {
+    _crypto_error = "decryption needs C+ >= 1.7.2 built with OpenSSL (" + str(e) + ")"
+    return nil
+  }
+  if plain == nil {
+    _crypto_error = "auth_failed"
+    return nil
+  }
+  return plain
+}
+
+fn _stego_plain_bytes(payload_obj) {
+  let plain = json.stringify(payload_obj)
+  let packed = nil
+  try {
+    packed = compression_native.zlib_compress(plain)
+  } catch e {
+    packed = nil
+  }
+  if packed != nil and len(packed) > 0 {
+    return {"bytes": packed, "compressed": true}
+  }
+  return {"bytes": plain, "compressed": false}
+}
+
+fn _stego_encode_host(host, carrier, payload_obj, passphrase) {
+  _build_error = ""
+  let cap = carrier["length"]
+  let payload = _stego_plain_bytes(payload_obj)
+  let salt = crypto.random_bytes(16)
+  let nonce = crypto.random_bytes(12)
+  let cttag = _stego_encrypt_raw(payload["bytes"], passphrase, salt, nonce, ENC_ITERATIONS)
+  if cttag == nil {
+    _build_error = _crypto_error
+    return nil
+  }
+  let boot = _stego_check(passphrase) + chr(1) + chr(payload["compressed"] and 1 or 0) + _be32(len(cttag)) + _be32(ENC_ITERATIONS) + salt + nonce + chr(0) + chr(0)
+  let blob = _xor_with_seed(boot, "bytemark-stego-v1-bootstrap\n" + passphrase) + cttag
+  if len(blob) * 8 > cap {
+    _build_error = "steganographic payload needs " + str(len(blob)) + " carrier bytes but only " + str(_floor_div8(cap)) + " are available in this " + carrier["format"] + " file (capacity is carrier bytes / 8)"
+    return nil
+  }
+  let seq = _stego_sequence(host, carrier, passphrase)
+  let changes = {}
+  let oldboot = _stego_read_bootstrap(host, carrier, passphrase)
+  if oldboot != nil {
+    let oldbits = STEGO_BOOT_BYTES * 8 + oldboot["payload_len"] * 8
+    if oldbits <= cap {
+      _stego_fill_bits(host, carrier, seq, 0, oldbits, crypto.random_bytes((oldbits + 7) / 8), changes)
+    }
+  }
+  _stego_fill_bits(host, carrier, seq, 0, len(blob) * 8, blob, changes)
+  return {"host": _stego_apply_changes(host, carrier, changes), "embedded_bytes": len(blob), "compressed": payload["compressed"], "capacity_bytes": _floor_div8(cap)}
+}
+
+fn _stego_strip_host(host, carrier, passphrase) {
+  _stego_error = ""
+  let boot = _stego_read_bootstrap(host, carrier, passphrase)
+  if boot == nil {
+    return nil
+  }
+  let bits = STEGO_BOOT_BYTES * 8 + boot["payload_len"] * 8
+  if bits > carrier["length"] {
+    _stego_error = "steganographic payload length exceeds the carrier capacity"
+    return nil
+  }
+  let changes = {}
+  _stego_fill_bits(host, carrier, boot["seq"], 0, bits, crypto.random_bytes((bits + 7) / 8), changes)
+  return {"host": _stego_apply_changes(host, carrier, changes), "embedded_bytes": STEGO_BOOT_BYTES + boot["payload_len"]}
+}
+
+fn _stego_bad_info(carrier, total_bytes, detail, code) {
+  let info = _corrupt_info(carrier["offset"], total_bytes, false, detail)
+  info["stego"] = true
+  info["encrypted"] = true
+  info["carrier"] = carrier["format"]
+  info["capacity_bytes"] = _floor_div8(carrier["length"])
+  info["payload_bytes"] = total_bytes
+  if code != nil {
+    info["error"] = code
+  }
+  return info
+}
+
+fn _stego_decode_host(host, carrier, passphrase) {
+  _trailer_error = ""
+  let boot = _stego_read_bootstrap(host, carrier, passphrase)
+  if boot == nil {
+    _trailer_error = "not_found"
+    return nil
+  }
+  let total = STEGO_BOOT_BYTES + boot["payload_len"]
+  if boot["version"] != 1 {
+    _trailer_error = "unsupported"
+    return _stego_bad_info(carrier, total, "unsupported steganographic payload version " + str(boot["version"]), "unsupported")
+  }
+  if boot["iterations"] < 1 or boot["iterations"] > 5000000 {
+    _trailer_error = "corrupt"
+    return _stego_bad_info(carrier, total, "steganographic payload parameters are out of range", "corrupt")
+  }
+  if total * 8 > carrier["length"] {
+    _trailer_error = "corrupt"
+    return _stego_bad_info(carrier, total, "steganographic payload length exceeds the carrier capacity", "corrupt")
+  }
+  let seq = boot["seq"]
+  let blob = _stego_read_bits(host, carrier, seq, STEGO_BOOT_BYTES * 8, boot["payload_len"] * 8)
+  let plain = _stego_decrypt_raw(blob, passphrase, boot["salt"], boot["nonce"], boot["iterations"])
+  let compressed = boot["flags"] % 2 == 1
+  if plain == nil {
+    let info = _stego_bad_info(carrier, total, _crypto_error, "corrupt")
+    info["compressed"] = compressed
+    if _crypto_error == "auth_failed" {
+      _trailer_error = "auth_failed"
+      info["error"] = "auth_failed"
+      info["detail"] = "steganographic payload authentication failed (tampered carrier bits)"
+    } else if text.starts_with(_crypto_error, "decryption needs") or text.starts_with(_crypto_error, "key derivation needs") {
+      _trailer_error = "unsupported"
+      info["error"] = "unsupported"
+    } else {
+      _trailer_error = "corrupt"
+    }
+    return info
+  }
+  let raw_json = plain
+  if compressed {
+    let decoded = nil
+    try {
+      decoded = compression_native.zlib_decompress(raw_json)
+    } catch e {
+      decoded = nil
+    }
+    if decoded == nil or len(decoded) == 0 or substr(decoded, 0, 1) != "{" {
+      _trailer_error = "corrupt"
+      let badz = _stego_bad_info(carrier, total, "compressed steganographic payload could not be decompressed", "corrupt")
+      badz["compressed"] = true
+      return badz
+    }
+    raw_json = decoded
+  }
+  let parsed = nil
+  try {
+    parsed = json.parse(raw_json)
+  } catch e {
+    _trailer_error = "corrupt"
+    return _stego_bad_info(carrier, total, "steganographic payload is not valid JSON", "corrupt")
+  }
+  let shape_error = _validate_payload(parsed)
+  if shape_error != nil {
+    _trailer_error = "invalid_shape"
+    let bads = _stego_bad_info(carrier, total, shape_error, "invalid_shape")
+    bads["compressed"] = compressed
+    return bads
+  }
+  _trailer_error = "ok"
+  return {
+    "data": parsed,
+    "offset": carrier["offset"],
+    "total_trailer_bytes": total,
+    "obfuscated": false,
+    "encrypted": true,
+    "stego": true,
+    "compressed": compressed,
+    "signature": "absent",
+    "signature_key": nil,
+    "integrity": "ok",
+    "carrier": carrier["format"],
+    "capacity_bytes": _floor_div8(carrier["length"]),
+    "payload_bytes": total
+  }
+}
+
+fn _extract_stego(filepath) {
+  _trailer_error = ""
+  let total_size = fs.size(filepath)
+  if total_size == nil {
+    _trailer_error = "not_found"
+    return nil
+  }
+  if total_size > MAX_ATOMIC_BYTES {
+    _trailer_error = "too_large"
+    let big = _corrupt_info(0, total_size, false, "carrier file exceeds the 64 MiB read limit")
+    big["error"] = "too_large"
+    big["stego"] = true
+    big["encrypted"] = true
+    return big
+  }
+  let host = nil
+  try {
+    host = fs.read(filepath)
+  } catch e {
+    _trailer_error = "corrupt"
+    return nil
+  }
+  let carrier = _stego_carrier(host)
+  if carrier == nil {
+    _trailer_error = "stego_unsupported"
+    return nil
+  }
+  let passphrase = _resolve_passphrase()
+  if passphrase == nil {
+    _trailer_error = "encrypted"
+    return nil
+  }
+  return _stego_decode_host(host, carrier, passphrase)
 }
 
 fn _payload_from_data(d) {
@@ -1471,6 +1977,9 @@ fn _highlight(s, matches) {
 }
 
 fn _load_hint() {
+  if opt_stego {
+    return "Supply the passphrase with --passphrase-file or BYTEMARK_PASSPHRASE, or remove the payload with --stego --strip-meta."
+  }
   if opt_sidecar {
     return "Fix the sidecar file, or remove it and inject again."
   }
@@ -1531,7 +2040,195 @@ fn _trailer_label(mode, compressed) {
 
 # ---- inject -------------------------------------------------------------------
 
+fn _write_whole_file(orig, dest, bytes) {
+  let mt = _safe_mtime(orig)
+  if dest == orig and opt_backup {
+    _backup_file(orig)
+  }
+  fs.write_atomic(dest, bytes)
+  _restore_mtime(dest, mt)
+  return true
+}
+
+fn _cmd_inject_stego(filepath, msg_input, meta_pairs, attach_paths, remove_keys, clear_msg, clear_meta, clear_attach) {
+  if msg_input == nil and len(meta_pairs) == 0 and len(attach_paths) == 0 and len(remove_keys) == 0 and not clear_msg and not clear_meta and not clear_attach {
+    _fail("nothing to inject: pass --msg, --msg-file, --meta, --attach, --remove, or a --clear-* flag")
+    return 1
+  }
+  let passphrase = _resolve_passphrase()
+  if passphrase == nil {
+    _fail(_pass_error != "" and _pass_error or "no passphrase supplied (use --passphrase, --passphrase-file, or BYTEMARK_PASSPHRASE); --stego requires one")
+    return 1
+  }
+  let existing = extract_trailer(filepath)
+  let scan_error = _trailer_error
+  if (existing != nil or scan_error != "not_found") and not force_mode {
+    _fail("'" + filepath + "' already has a ByteMark trailer; strip it first, or pass --force to discard it and embed steganographically instead")
+    return 1
+  }
+  let host = nil
+  try {
+    host = fs.read(filepath)
+  } catch e {
+    _fail("could not read '" + filepath + "': " + str(e))
+    return 1
+  }
+  if existing != nil and existing["offset"] != nil and existing["offset"] < len(host) {
+    _warn("discarding the existing trailer in '" + filepath + "' (--force); the steganographic payload starts from the clean carrier bytes.")
+    host = substr(host, 0, existing["offset"])
+  }
+  let carrier = _stego_carrier(host)
+  if carrier == nil {
+    _fail(_stego_error + " in '" + filepath + "'")
+    return 1
+  }
+  let payload = _empty_payload()
+  let info = _stego_decode_host(host, carrier, passphrase)
+  if info != nil {
+    if info["error"] != nil {
+      if not force_mode {
+        _fail("existing steganographic payload in '" + filepath + "' is unreadable: " + info["detail"])
+        return 1
+      }
+      _warn("existing steganographic payload is unreadable (" + info["detail"] + "); it will be overwritten.")
+    } else {
+      payload = _payload_from_data(info["data"])
+    }
+  }
+  let applied = false
+  try {
+    applied = _apply_edits(payload, msg_input, meta_pairs, attach_paths, remove_keys, clear_msg, clear_meta, clear_attach)
+  } catch e {
+    _fail(str(e))
+    return 1
+  }
+  if not applied {
+    _fail(_build_error)
+    return 1
+  }
+  let dest = _dest_for(filepath)
+  let payload_obj = _payload_object(payload)
+  if opt_dry_run {
+    let plain_est = _stego_plain_bytes(payload_obj)
+    let est = STEGO_BOOT_BYTES + len(plain_est["bytes"]) + 16
+    let cap_bytes = _floor_div8(carrier["length"])
+    if est > cap_bytes {
+      _fail("steganographic payload needs " + str(est) + " carrier bytes but only " + str(cap_bytes) + " are available in this " + carrier["format"] + " file (capacity is carrier bytes / 8)")
+      return 1
+    }
+    print("[dry-run] would embed a " + str(est) + "-byte payload in '" + dest + "' (steganographic LSB, " + carrier["format"] + " carrier, file size unchanged)")
+    if opt_json {
+      print(json.stringify({"file": dest, "status": "dry-run", "action": "inject", "mode": "stego-lsb", "carrier": carrier["format"], "encrypted": true, "compressed": plain_est["compressed"], "payload_bytes": est, "capacity_bytes": cap_bytes}))
+    }
+    return 0
+  }
+  let encoded = _stego_encode_host(host, carrier, payload_obj, passphrase)
+  if encoded == nil {
+    _fail(_build_error)
+    return 1
+  }
+  try {
+    _write_whole_file(filepath, dest, encoded["host"])
+  } catch e {
+    _fail("could not write '" + dest + "': " + str(e))
+    return 1
+  }
+  let action_name = info != nil and info["error"] == nil and "update" or "inject"
+  if opt_json {
+    print(json.stringify({"file": dest, "status": "ok", "action": action_name, "mode": "stego-lsb", "carrier": carrier["format"], "encrypted": true, "compressed": encoded["compressed"], "payload_bytes": encoded["embedded_bytes"], "capacity_bytes": encoded["capacity_bytes"]}))
+  } else {
+    _say(_paint("32", "✓") + " Metadata and message embedded in '" + dest + "' [Steganographic LSB (" + carrier["format"] + "), encrypted, file size unchanged].")
+  }
+  return 0
+}
+
+fn _cmd_edit_stego(filepath, remove_keys, clear_msg, clear_meta, clear_attach) {
+  let passphrase = _resolve_passphrase()
+  if passphrase == nil {
+    _fail(_pass_error != "" and _pass_error or "no passphrase supplied (use --passphrase, --passphrase-file, or BYTEMARK_PASSPHRASE); --stego requires one")
+    return 1
+  }
+  let existing = extract_trailer(filepath)
+  if existing != nil or _trailer_error != "not_found" {
+    _fail("'" + filepath + "' has a ByteMark trailer; remove it with --strip-meta (without --stego) before editing the steganographic payload")
+    return 1
+  }
+  let host = nil
+  try {
+    host = fs.read(filepath)
+  } catch e {
+    _fail("could not read '" + filepath + "': " + str(e))
+    return 1
+  }
+  let carrier = _stego_carrier(host)
+  if carrier == nil {
+    _fail(_stego_error + " in '" + filepath + "'")
+    return 1
+  }
+  let info = _stego_decode_host(host, carrier, passphrase)
+  if info == nil {
+    if _trailer_error == "not_found" {
+      _fail("no steganographic payload found in '" + filepath + "' (none embedded, or wrong passphrase)")
+    } else {
+      _fail(_trailer_message(_trailer_error) + " in '" + filepath + "'")
+    }
+    return 1
+  }
+  if info["error"] != nil {
+    _fail("steganographic payload in '" + filepath + "' is unreadable: " + info["detail"])
+    return 1
+  }
+  let payload = _payload_from_data(info["data"])
+  let applied = false
+  try {
+    applied = _apply_edits(payload, nil, [], [], remove_keys, clear_msg, clear_meta, clear_attach)
+  } catch e {
+    _fail(str(e))
+    return 1
+  }
+  if not applied {
+    _fail(_build_error)
+    return 1
+  }
+  let dest = _dest_for(filepath)
+  let payload_obj = _payload_object(payload)
+  if opt_dry_run {
+    let plain_est = _stego_plain_bytes(payload_obj)
+    let est = STEGO_BOOT_BYTES + len(plain_est["bytes"]) + 16
+    let cap_bytes = _floor_div8(carrier["length"])
+    if est > cap_bytes {
+      _fail("steganographic payload needs " + str(est) + " carrier bytes but only " + str(cap_bytes) + " are available in this " + carrier["format"] + " file (capacity is carrier bytes / 8)")
+      return 1
+    }
+    print("[dry-run] would rewrite the steganographic payload in '" + dest + "' (" + str(est) + " embedded bytes, " + carrier["format"] + " carrier, file size unchanged)")
+    if opt_json {
+      print(json.stringify({"file": dest, "status": "dry-run", "action": "edit", "mode": "stego-lsb", "carrier": carrier["format"], "encrypted": true, "compressed": plain_est["compressed"], "payload_bytes": est, "capacity_bytes": cap_bytes}))
+    }
+    return 0
+  }
+  let encoded = _stego_encode_host(host, carrier, payload_obj, passphrase)
+  if encoded == nil {
+    _fail(_build_error)
+    return 1
+  }
+  try {
+    _write_whole_file(filepath, dest, encoded["host"])
+  } catch e {
+    _fail("could not write '" + dest + "': " + str(e))
+    return 1
+  }
+  if opt_json {
+    print(json.stringify({"file": dest, "status": "ok", "action": "edit", "mode": "stego-lsb", "carrier": carrier["format"], "encrypted": true, "compressed": encoded["compressed"], "payload_bytes": encoded["embedded_bytes"], "capacity_bytes": encoded["capacity_bytes"]}))
+  } else {
+    _say(_paint("32", "✓") + " Updated metadata in '" + dest + "' [Steganographic LSB (" + carrier["format"] + "), encrypted, file size unchanged].")
+  }
+  return 0
+}
+
 fn cmd_inject_one(filepath, msg_input, meta_pairs, attach_paths, remove_keys, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag, enc_flag) {
+  if opt_stego {
+    return _cmd_inject_stego(filepath, msg_input, meta_pairs, attach_paths, remove_keys, clear_msg, clear_meta, clear_attach)
+  }
   if msg_input == nil and len(meta_pairs) == 0 and len(attach_paths) == 0 and len(remove_keys) == 0 and not clear_msg and not clear_meta and not clear_attach {
     _fail("nothing to inject: pass --msg, --msg-file, --meta, --attach, --remove, or a --clear-* flag")
     return 1
@@ -1691,6 +2388,9 @@ fn cmd_inject_one(filepath, msg_input, meta_pairs, attach_paths, remove_keys, cl
 # ---- edit (remove / clear without a full inject) --------------------------------
 
 fn cmd_edit_one(filepath, remove_keys, clear_msg, clear_meta, clear_attach, raw_flag, obf_flag, compress_flag, enc_flag) {
+  if opt_stego {
+    return _cmd_edit_stego(filepath, remove_keys, clear_msg, clear_meta, clear_attach)
+  }
   if opt_sidecar {
     if enc_flag or opt_sign {
       _fail("--encrypt and --sign are not supported with --sidecar; use a trailer instead")
@@ -1857,12 +2557,20 @@ fn cmd_read_one(filepath) {
       }
       print(_paint("2", "Status") + "        : " + _paint("31;1", status_text))
       print(_paint("2", "Detail") + "        : " + detail)
-      print(_paint("2", "Byte offset") + "   : " + str(info["offset"]) + " (trailer size: " + str(info["total_trailer_bytes"]) + " bytes)")
+      if info["stego"] == true {
+        print(_paint("2", "Byte offset") + "   : " + str(info["offset"]) + " (embedded size: " + str(info["total_trailer_bytes"]) + " bytes)")
+      } else {
+        print(_paint("2", "Byte offset") + "   : " + str(info["offset"]) + " (trailer size: " + str(info["total_trailer_bytes"]) + " bytes)")
+      }
       print("")
-      print("A trailer was found but cannot be read safely.")
-      if opt_sidecar {
+      if info["stego"] == true {
+        print("A steganographic payload was found but cannot be read safely.")
+        print("Run: bytemark '" + filepath + "' --stego --strip-meta --passphrase-file <file>")
+      } else if opt_sidecar {
+        print("A trailer was found but cannot be read safely.")
         print("Fix or remove the sidecar file: '" + _resolve_sidecar_path(filepath) + "'")
       } else {
+        print("A trailer was found but cannot be read safely.")
         print("Run: bytemark '" + filepath + "' --strip-meta")
       }
     }
@@ -1881,6 +2589,9 @@ fn cmd_read_one(filepath) {
   if opt_sidecar {
     mode_name = "sidecar"
     mode_text = "Sidecar (plain JSON file)"
+  } else if info["stego"] == true {
+    mode_name = "stego-lsb"
+    mode_text = "Steganographic LSB (" + (info["carrier"] == nil and "carrier" or info["carrier"]) + ", encrypted, file size unchanged)"
   } else if info["encrypted"] == true {
     mode_name = "encrypted"
     mode_text = "Encrypted (AES-256-GCM, passphrase)"
@@ -1937,6 +2648,12 @@ fn cmd_read_one(filepath) {
       out["size"] = fs.size(filepath)
       out["offset"] = info["offset"]
       out["trailer_bytes"] = info["total_trailer_bytes"]
+      if info["stego"] == true {
+        out["stego"] = true
+        out["carrier"] = info["carrier"]
+        out["capacity_bytes"] = info["capacity_bytes"]
+        out["payload_bytes"] = info["payload_bytes"]
+      }
     }
     print(json.stringify(out))
     return 0
@@ -1949,7 +2666,11 @@ fn cmd_read_one(filepath) {
     }
     let fsize = fs.size(filepath)
     print(_paint("2", "File size") + "    : " + _human(fsize) + " (" + str(fsize) + " bytes)")
-    print(_paint("2", "Trailer") + "      : " + str(info["total_trailer_bytes"]) + " bytes at offset " + str(info["offset"]) + " (0x" + _hex_n(info["offset"], 1) + ")")
+    if info["stego"] == true {
+      print(_paint("2", "Embedded") + "     : " + str(info["payload_bytes"]) + " bytes in carrier LSBs (carrier offset " + str(info["offset"]) + ", capacity " + str(info["capacity_bytes"]) + " bytes)")
+    } else {
+      print(_paint("2", "Trailer") + "      : " + str(info["total_trailer_bytes"]) + " bytes at offset " + str(info["offset"]) + " (0x" + _hex_n(info["offset"], 1) + ")")
+    }
   } else {
     print(_paint("2", "Sidecar") + "      : " + _resolve_sidecar_path(filepath))
   }
@@ -2159,20 +2880,23 @@ fn cmd_verify_one(filepath) {
     if opt_json {
       print(json.stringify({"file": filepath, "status": info["error"], "ok": false, "detail": detail, "offset": info["offset"], "trailer_bytes": info["total_trailer_bytes"]}))
     } else {
-      print(_paint("31;1", "✗") + " '" + filepath + "': trailer is " + info["error"] + " (" + detail + ").")
+      let what_err = info["stego"] == true and "steganographic payload is " or "trailer is "
+      print(_paint("31;1", "✗") + " '" + filepath + "': " + what_err + info["error"] + " (" + detail + ").")
     }
     return 1
   }
   let mode_name2 = "obfuscated"
   if opt_sidecar {
     mode_name2 = "sidecar"
+  } else if info["stego"] == true {
+    mode_name2 = "stego-lsb"
   } else if info["encrypted"] == true {
     mode_name2 = "encrypted"
   } else if not info["obfuscated"] {
     mode_name2 = "raw"
   }
   if opt_json {
-    print(json.stringify({
+    let outv = {
       "file": filepath,
       "status": "ok",
       "ok": true,
@@ -2184,11 +2908,20 @@ fn cmd_verify_one(filepath) {
       "signature_key": info["signature_key"],
       "offset": info["offset"],
       "trailer_bytes": info["total_trailer_bytes"]
-    }))
+    }
+    if info["stego"] == true {
+      outv["stego"] = true
+      outv["carrier"] = info["carrier"]
+      outv["capacity_bytes"] = info["capacity_bytes"]
+      outv["payload_bytes"] = info["payload_bytes"]
+    }
+    print(json.stringify(outv))
   } else {
     let what = "trailer OK"
     if opt_sidecar {
       what = "sidecar metadata OK"
+    } else if info["stego"] == true {
+      what = "steganographic payload OK"
     }
     let sig_note = ""
     if info["signature"] == "valid_embedded" or info["signature"] == "valid_trusted" {
@@ -2202,6 +2935,58 @@ fn cmd_verify_one(filepath) {
 # ---- strip ------------------------------------------------------------------------
 
 fn cmd_strip_one(filepath) {
+  if opt_stego {
+    let passphrase = _resolve_passphrase()
+    if passphrase == nil {
+      _fail(_pass_error != "" and _pass_error or "no passphrase supplied (use --passphrase, --passphrase-file, or BYTEMARK_PASSPHRASE); --stego requires one")
+      return 1
+    }
+    let host = nil
+    try {
+      host = fs.read(filepath)
+    } catch e {
+      _fail("could not read '" + filepath + "': " + str(e))
+      return 1
+    }
+    let carrier = _stego_carrier(host)
+    if carrier == nil {
+      _fail(_stego_error + " in '" + filepath + "'")
+      return 1
+    }
+    let stripped = _stego_strip_host(host, carrier, passphrase)
+    if stripped == nil {
+      if _stego_error != "" {
+        _fail(_stego_error + " in '" + filepath + "'")
+        return 1
+      }
+      if opt_json {
+        print(json.stringify({"file": filepath, "status": "not_found", "action": "strip", "mode": "stego-lsb"}))
+      } else {
+        print("No steganographic payload found in '" + filepath + "' (none embedded, or wrong passphrase).")
+      }
+      return 0
+    }
+    let dest = _dest_for(filepath)
+    if opt_dry_run {
+      print("[dry-run] would randomize " + str(stripped["embedded_bytes"]) + " embedded bytes in '" + dest + "' (steganographic LSB, " + carrier["format"] + " carrier, file size unchanged)")
+      if opt_json {
+        print(json.stringify({"file": dest, "status": "dry-run", "action": "strip", "mode": "stego-lsb", "carrier": carrier["format"], "removed_bytes": stripped["embedded_bytes"], "offset": carrier["offset"]}))
+      }
+      return 0
+    }
+    try {
+      _write_whole_file(filepath, dest, stripped["host"])
+    } catch e {
+      _fail("could not write '" + dest + "': " + str(e))
+      return 1
+    }
+    if opt_json {
+      print(json.stringify({"file": dest, "status": "ok", "action": "strip", "mode": "stego-lsb", "carrier": carrier["format"], "removed_bytes": stripped["embedded_bytes"], "offset": carrier["offset"]}))
+    } else {
+      _say(_paint("32", "✓") + " Removed steganographic payload from '" + dest + "'. File size unchanged (carrier LSBs randomized; the original bits cannot be restored).")
+    }
+    return 0
+  }
   if opt_sidecar {
     let sc_path3 = _resolve_sidecar_path(filepath)
     if not fs.exists(sc_path3) {
@@ -2723,6 +3508,7 @@ fn usage() {
   print("  --obfuscate             force obfuscated storage when updating")
   print("  --compress              zlib-compress the payload (obfuscated/encrypted only)")
   print("  --encrypt               store the payload AES-256-GCM encrypted (passphrase, C+ >= 1.7.2)")
+  print("  --stego                 embed in BMP/WAV carrier LSBs instead of a trailer (size unchanged, passphrase required)")
   print("  --passphrase <text>     passphrase for --encrypt (visible in process list; prefer file/env)")
   print("  --passphrase-file <p>   read the passphrase from a file (first line)")
   print("  --sign                  attach an Ed25519 signature over file bytes + payload")
@@ -2753,6 +3539,10 @@ fn usage() {
   print("  * ZIP, gzip, bzip2, xz, 7z and RAR files are refused by default")
   print("    because an appended trailer can break them; pass --force to override.")
   print("  * Without --raw/--obfuscate, updating keeps the existing storage mode.")
+  print("  * --stego works only on uncompressed 24/32-bit BMP and PCM WAV files.")
+  print("    The file size never changes and a passphrase is mandatory, but any")
+  print("    re-encode destroys the payload and stripping cannot restore the")
+  print("    original carrier LSBs. It hides data from casual inspection only.")
   print("  * Multiple files may be given for --read-meta, --search, --get, --verify,")
   print("    --strip-meta, --inject, --remove/--clear-* and the viewer.")
 }
@@ -2811,7 +3601,7 @@ let clear_meta = false
 let clear_attach = false
 let edit_requested = false
 
-let bare_flags = ["--inject", "--read-meta", "--strip-meta", "--verify", "--scan", "--list", "--raw", "--obfuscate", "--compress", "--encrypt", "--sign", "--force", "--quiet", "--json", "--dry-run", "--backup", "--case-sensitive", "--regex", "--recursive", "--clear-msg", "--clear-meta", "--clear-attachments", "--no-color", "--no-preserve-times", "--help", "--version"]
+let bare_flags = ["--inject", "--read-meta", "--strip-meta", "--verify", "--scan", "--list", "--raw", "--obfuscate", "--compress", "--encrypt", "--stego", "--sign", "--force", "--quiet", "--json", "--dry-run", "--backup", "--case-sensitive", "--regex", "--recursive", "--clear-msg", "--clear-meta", "--clear-attachments", "--no-color", "--no-preserve-times", "--help", "--version"]
 
 let i = 0
 let no_flags = false
@@ -2870,6 +3660,9 @@ while i < argc() {
     i += 1
   } else if not no_flags and name == "--encrypt" {
     opt_encrypt = true
+    i += 1
+  } else if not no_flags and name == "--stego" {
+    opt_stego = true
     i += 1
   } else if not no_flags and name == "--sign" {
     opt_sign = true
@@ -3080,6 +3873,26 @@ if opt_private_key != nil and not opt_sign {
   _fail("--private-key requires --sign")
   exit(1)
 }
+if opt_stego and opt_sidecar {
+  _fail("--stego cannot be combined with --sidecar")
+  exit(1)
+}
+if opt_stego and opt_sign {
+  _fail("--sign is not supported with --stego (a signature cannot cover bytes that embedding rewrites)")
+  exit(1)
+}
+if opt_stego and opt_encrypt {
+  _fail("--encrypt is redundant with --stego: steganographic payloads are always passphrase-encrypted")
+  exit(1)
+}
+if opt_stego and (raw_flag or obf_flag) {
+  _fail("--stego cannot be combined with --raw or --obfuscate")
+  exit(1)
+}
+if opt_stego and opt_trusted_key != nil {
+  _fail("--trusted-key is not supported with --stego")
+  exit(1)
+}
 if opt_recursive and action != "scan" {
   _fail("--recursive requires --scan")
   exit(1)
@@ -3109,6 +3922,13 @@ if opt_sign and action != "inject" and action != "edit" {
 if opt_encrypt and action != "inject" and action != "edit" {
   _fail("--encrypt requires --inject or an edit (--remove/--clear-*)")
   exit(1)
+}
+if opt_stego and action != "inject" and action != "edit" and action != "read" and action != "get" and action != "search" and action != "extract" and action != "verify" and action != "strip" {
+  _fail("--stego requires --inject, an edit (--remove/--clear-*), --read-meta, --get, --search, --extract, --verify, or --strip-meta")
+  exit(1)
+}
+if opt_stego and compress_flag {
+  _warn("--compress is implied by --stego (payloads are always zlib-compressed when that shrinks them) and is ignored here.")
 }
 if opt_trusted_key != nil {
   trusted_key_hex = _read_key_file(opt_trusted_key, "trusted key")

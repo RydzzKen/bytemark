@@ -45,7 +45,7 @@ PY
 
 echo "== version, help, argument errors"
 out=$(bm --version); rc=$?
-check_eq "--version output" "bytemark 1.3.0" "$out"
+check_eq "--version output" "bytemark 1.4.0" "$out"
 check_rc "--version exit code" 0 $rc
 out=$(bm --help); rc=$?
 check_contains "--help mentions inject" "$out" "--inject"
@@ -482,6 +482,139 @@ PY
     cmp -s "$TMP/enc-signed.bin" "$TMP/base.png" && ok "encrypted+signed strip restores bytes" || bad "encrypted+signed strip restores bytes"
 else
     ok "P3 tests skipped (cplus without ed25519 support, needs >= 1.7.2)"
+fi
+
+echo "== P4: steganographic LSB carriers (BMP/WAV)"
+if "$CPLUS_BIN" -e 'import "crypto"; print(len(crypto.ed25519_keygen()["private"]) == 64)' 2>/dev/null | grep -q true; then
+    python3 - "$TMP/carrier.bmp" "$TMP/carrier.wav" <<'PY'
+import struct, sys, wave
+w = h = 200
+row = ((w * 3 + 3) // 4) * 4
+pix = bytearray()
+for y in range(h):
+    r = bytearray()
+    for x in range(w):
+        r += bytes([x % 256, y % 256, (x + y) % 256])
+    r += b"\x00" * (row - len(r))
+    pix += r
+hdr = b"BM" + struct.pack("<IHHI", 54 + len(pix), 0, 0, 54) + struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(pix), 2835, 2835, 0, 0)
+open(sys.argv[1], "wb").write(hdr + pix)
+with wave.open(sys.argv[2], "wb") as f:
+    f.setnchannels(1)
+    f.setsampwidth(2)
+    f.setframerate(44100)
+    f.writeframes(b"".join(struct.pack("<h", (i * 7) % 2000 - 1000) for i in range(60000)))
+PY
+    printf 'stegopass\n' > "$TMP/stego-pass.txt"
+    printf 'wrongpass\n' > "$TMP/stego-wrong.txt"
+
+    cp "$TMP/carrier.bmp" "$TMP/stego.bmp"
+    bm "$TMP/stego.bmp" --inject --stego --passphrase-file "$TMP/stego-pass.txt" --msg "hidden in pixels" --meta "k=v" --meta "other=x" >/dev/null
+    check_rc "stego BMP inject succeeds" 0 $?
+    python3 - "$TMP/carrier.bmp" "$TMP/stego.bmp" <<'PY'
+import sys
+a = open(sys.argv[1], "rb").read()
+b = open(sys.argv[2], "rb").read()
+assert len(a) == len(b), "size changed"
+assert a[:54] == b[:54], "header changed"
+diffs = [i for i in range(len(a)) if a[i] != b[i]]
+assert diffs, "nothing embedded"
+assert all((a[i] ^ b[i]) <= 1 for i in diffs), "non-LSB byte changed"
+assert b"bytemark" not in b.lower(), "magic string leaked"
+assert a != b
+PY
+    check_rc "stego BMP: size/header intact, only LSBs changed, no magic" 0 $?
+    out=$(bm "$TMP/stego.bmp" --read-meta --stego --passphrase-file "$TMP/stego-pass.txt")
+    check_contains "stego BMP read-back" "$out" "hidden in pixels"
+    check_contains "stego BMP mode reported" "$out" "Steganographic LSB (BMP"
+    out=$(bm "$TMP/stego.bmp" --read-meta)
+    check_contains "normal read sees no trailer in stego file" "$out" "No ByteMark metadata/message found"
+    out=$(bm "$TMP/stego.bmp" --read-meta --stego --passphrase-file "$TMP/stego-wrong.txt"); rc=$?
+    check_contains "wrong passphrase looks like a clean file" "$out" "No ByteMark metadata/message found"
+    check_rc "wrong passphrase read exit code" 0 $rc
+    out=$(bm "$TMP/stego.bmp" --verify --stego --passphrase-file "$TMP/stego-pass.txt" --json)
+    printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["mode"]=="stego-lsb" and d["carrier"]=="BMP" and d["capacity_bytes"]>=d["payload_bytes"]>0 and d["ok"]==True' \
+        && ok "stego verify JSON reports carrier and capacity" || bad "stego verify JSON reports carrier and capacity"
+    out=$(bm "$TMP/stego.bmp" --search HIDDEN --stego --passphrase-file "$TMP/stego-pass.txt")
+    check_contains "search works in stego payload" "$out" "[Message line 1]"
+    bm "$TMP/stego.bmp" --remove k --stego --passphrase-file "$TMP/stego-pass.txt" >/dev/null
+    check_rc "stego edit (remove) succeeds" 0 $?
+    out=$(bm "$TMP/stego.bmp" --read-meta --stego --passphrase-file "$TMP/stego-pass.txt")
+    check_not_contains "edited stego payload lost removed key" "$out" "k : v"
+    check_contains "edited stego payload keeps other keys" "$out" "other : x"
+
+    cp "$TMP/stego.bmp" "$TMP/stego-tamper.bmp"
+    python3 - "$TMP/stego-tamper.bmp" <<'PY'
+import sys
+p = sys.argv[1]
+d = bytearray(open(p, "rb").read())
+for i in range(54, 2054):
+    d[i] ^= 1
+open(p, "wb").write(bytes(d))
+PY
+    bm "$TMP/stego-tamper.bmp" --verify --stego --passphrase-file "$TMP/stego-pass.txt" >/dev/null 2>&1
+    check_rc "tampered carrier LSBs rejected" 1 $?
+
+    bm "$TMP/stego.bmp" --strip-meta --stego --passphrase-file "$TMP/stego-pass.txt" >/dev/null
+    check_rc "stego strip succeeds" 0 $?
+    out=$(bm "$TMP/stego.bmp" --read-meta --stego --passphrase-file "$TMP/stego-pass.txt")
+    check_contains "stripped stego payload reads as clean" "$out" "No ByteMark metadata/message found"
+    python3 - "$TMP/carrier.bmp" "$TMP/stego.bmp" <<'PY'
+import struct, sys
+a = open(sys.argv[1], "rb").read()
+b = open(sys.argv[2], "rb").read()
+assert len(a) == len(b), "strip changed size"
+assert b[:2] == b"BM", "strip broke BMP signature"
+assert struct.unpack("<I", b[2:6])[0] == len(b), "strip broke BMP size field"
+PY
+    check_rc "stego strip keeps BMP valid and same size" 0 $?
+
+    cp "$TMP/carrier.wav" "$TMP/stego.wav"
+    bm "$TMP/stego.wav" --inject --stego --passphrase-file "$TMP/stego-pass.txt" --msg "hidden in audio" >/dev/null
+    check_rc "stego WAV inject succeeds" 0 $?
+    out=$(BYTEMARK_PASSPHRASE='stegopass' bm "$TMP/stego.wav" --get message --stego)
+    check_eq "stego WAV env-passphrase get" "hidden in audio" "$out"
+    python3 - "$TMP/carrier.wav" "$TMP/stego.wav" <<'PY'
+import sys, wave
+a = open(sys.argv[1], "rb").read()
+b = open(sys.argv[2], "rb").read()
+assert len(a) == len(b), "size changed"
+with wave.open(sys.argv[2]) as f:
+    assert f.getnframes() == 60000
+PY
+    check_rc "stego WAV size unchanged and still playable" 0 $?
+
+    cp "$TMP/carrier.bmp" "$TMP/stego-tiny.bmp"
+    python3 - "$TMP/stego-tiny.bmp" <<'PY'
+import sys
+p = sys.argv[1]
+d = open(p, "rb").read()
+open(p, "wb").write(d[:54 + 1000])
+PY
+    cp "$TMP/stego-tiny.bmp" "$TMP/stego-tiny-before.bmp"
+    bm "$TMP/stego-tiny.bmp" --inject --stego --passphrase-file "$TMP/stego-pass.txt" --msg "too long for this carrier" --meta "data=$(python3 -c 'print("x" * 2000)')" >/dev/null 2>&1
+    check_rc "stego capacity overflow rejected" 1 $?
+    cmp -s "$TMP/stego-tiny.bmp" "$TMP/stego-tiny-before.bmp" && ok "capacity overflow leaves file untouched" || bad "capacity overflow leaves file untouched"
+
+    cp "$TMP/base.png" "$TMP/stego.png"
+    bm "$TMP/stego.png" --inject --stego --passphrase-file "$TMP/stego-pass.txt" --msg x >/dev/null 2>&1
+    check_rc "stego PNG carrier rejected" 1 $?
+    (unset BYTEMARK_PASSPHRASE; bm "$TMP/carrier.wav" --inject --stego --msg x >/dev/null 2>&1)
+    check_rc "stego without passphrase rejected" 1 $?
+    bm "$TMP/carrier.wav" --inject --stego --encrypt --passphrase-file "$TMP/stego-pass.txt" --msg x >/dev/null 2>&1
+    check_rc "stego with --encrypt rejected as redundant" 1 $?
+    bm "$TMP/carrier.wav" --inject --stego --sign --passphrase-file "$TMP/stego-pass.txt" --msg x >/dev/null 2>&1
+    check_rc "stego with --sign rejected" 1 $?
+    cp "$TMP/carrier.bmp" "$TMP/stego-trailer.bmp"
+    bm "$TMP/stego-trailer.bmp" --inject --msg "normal trailer" >/dev/null
+    bm "$TMP/stego-trailer.bmp" --inject --stego --passphrase-file "$TMP/stego-pass.txt" --msg x >/dev/null 2>&1
+    check_rc "stego over existing trailer rejected" 1 $?
+    cp "$TMP/carrier.wav" "$TMP/stego-dry.wav"
+    out=$(bm "$TMP/stego-dry.wav" --inject --stego --passphrase-file "$TMP/stego-pass.txt" --msg dry --dry-run)
+    check_contains "stego dry-run reports unchanged size" "$out" "file size unchanged"
+    cmp -s "$TMP/stego-dry.wav" "$TMP/carrier.wav" && ok "stego dry-run leaves file untouched" || bad "stego dry-run leaves file untouched"
+else
+    ok "P4 tests skipped (cplus without AES-GCM support, needs >= 1.7.2)"
 fi
 
 echo

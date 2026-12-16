@@ -9,8 +9,8 @@ The `--raw` mode stores plain JSON (with an internal checksum field).
 ByteMark is a single-file C+ script (`bytemark.cp`), not a standalone binary.
 It needs the C+ runtime. Installing it as a command through the registry
 needs C+ **1.7.0 or newer** (app package support); the script itself runs on
-C+ 1.6.1+. The encryption and signing features (`--encrypt`, `--sign`,
-`--keygen`) additionally need C+ **1.7.2 or newer** built with OpenSSL
+C+ 1.6.1+. The encryption, signing, and steganography features
+(`--encrypt`, `--sign`, `--keygen`, `--stego`) additionally need C+ **1.7.2 or newer** built with OpenSSL
 (`crypto.aes_gcm_*` and `crypto.ed25519_*`); on older cores they fail with a
 clear "needs C+ >= 1.7.2" message while everything else keeps working.
 
@@ -42,7 +42,7 @@ cplus bytemark.cp foto.png --read-meta
 ## Usage
 
 ```text
-ByteMark :: v1.3.0
+ByteMark :: v1.4.0
 
 bytemark <file> [options]                view file (native hex viewer by default)
 bytemark <file> --inject [options]       add or update metadata/message
@@ -78,6 +78,9 @@ bytemark diary.bin --read-meta --passphrase-file pass.txt
 bytemark --keygen ~/.bytemark-sign.key
 bytemark example.png --inject --sign --private-key ~/.bytemark-sign.key --msg "release"
 bytemark example.png --verify --trusted-key ~/.bytemark-sign.key.pub
+bytemark photo.bmp --inject --stego --passphrase-file pass.txt --msg "hidden"
+bytemark photo.bmp --read-meta --stego --passphrase-file pass.txt
+bytemark photo.bmp --strip-meta --stego --passphrase-file pass.txt
 ```
 
 Injecting into a file that already has a trailer preserves the existing
@@ -99,6 +102,7 @@ original modification time is preserved unless `--no-preserve-times` is used.
 | `--obfuscate` | force obfuscated storage when updating |
 | `--compress` | zlib-compress the payload (obfuscated/encrypted only) |
 | `--encrypt` | store the payload AES-256-GCM encrypted (needs a passphrase) |
+| `--stego` | embed in BMP/WAV carrier LSBs instead of a trailer (file size unchanged; passphrase required; always encrypted) |
 | `--passphrase <text>` | passphrase for `--encrypt` (visible in the process list; prefer the file/env options) |
 | `--passphrase-file <path>` | read the passphrase from a file (first line) |
 | `--sign` | attach an Ed25519 signature over the file bytes + payload |
@@ -166,6 +170,39 @@ the trusted key when the sender's key is known out of band. An unsigned
 update of a signed payload drops the signature with a warning. Signing
 supports host files up to 64 MiB.
 
+### Steganographic LSB mode (P4, needs C+ 1.7.2+)
+
+`--stego` embeds the payload (zlib-compressed when that helps, then
+AES-256-GCM encrypted like `--encrypt`) in the **least significant bit of
+carrier bytes**, instead of appending a trailer. Supported carriers are
+uncompressed 24/32-bit BMP pixel data and PCM WAV sample data; other
+formats are refused. The file size never changes, no magic or footer is
+written, and the bits are scattered over the carrier at positions derived
+from the passphrase (PBKDF2 key + a stride permutation seeded by the
+passphrase and the immutable file header). A 48-byte whitened bootstrap
+(check bytes, payload length, iterations, salt, nonce) tells the reader
+where the payload begins.
+
+A passphrase is mandatory (`--passphrase-file`, `--passphrase`, or
+`BYTEMARK_PASSPHRASE`). With a wrong passphrase, a stego file reads
+exactly like a clean file ("no metadata found") — there is no marker that
+reveals a payload exists. Capacity is one bit per carrier byte, so a
+1-megapixel BMP holds roughly 375 KB of payload; `--dry-run` reports the
+need before anything is written, and reads/edits/verification/get/search/
+extract all work through the usual commands with `--stego` added.
+`--scan` cannot discover stego payloads (that is the point) and refuses
+the flag. Do not mix modes: a file with a normal trailer is refused for
+`--stego`, and a normal trailer appended afterwards invalidates the
+hidden payload.
+
+Be honest about the limits: no size change, no footer, and no plaintext
+magic hide the payload from casual inspection, `strings`, and size
+checks — but anyone holding the original file can diff LSBs, statistical
+LSB steganalysis may notice, and **any re-encode, resize, or format
+conversion destroys the payload**. `--strip-meta --stego` randomizes the
+used carrier LSBs (passphrase required); the original carrier bits are
+not recoverable afterwards.
+
 ## Trailer format
 
 ```text
@@ -199,6 +236,11 @@ The payload object is:
   ciphertext || tag(16)`; AES-256-GCM with the PBKDF2-derived key and the
   associated data `bytemark-enc-v3`. With `--compress`, the encrypted
   plaintext is zlib data instead of JSON.
+- **Steganographic**: no trailer at all. A 48-byte whitened bootstrap
+  (8-byte passphrase check, version, flags, payload length and iterations
+  as u32be, salt16, nonce12) followed by raw `ciphertext || tag(16)`
+  (AES-256-GCM, AAD `bytemark-stego-v1`), embedded MSB-first in carrier
+  LSBs in passphrase-derived stride order.
 - Trailer V2 files written by older ByteMark versions remain readable.
 
 ## Development
@@ -213,7 +255,9 @@ search modes, colors, the native viewer, scanning, sidecars, backup /
 dry-run / output modes, stdin messages, batch runs, mtime preservation,
 attachment extraction (including path-traversal containment), Ed25519
 keygen/sign/trusted-key verification, and AES-256-GCM encrypted trailers
-(passphrase file/env, wrong-passphrase and tamper rejection).
+(passphrase file/env, wrong-passphrase and tamper rejection), and
+steganographic BMP/WAV LSB embedding (size-identical roundtrips, LSB-only
+diffs, wrong-passphrase invisibility, capacity limits, randomized strip).
 
 ## License
 
